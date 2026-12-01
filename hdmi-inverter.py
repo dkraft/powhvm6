@@ -12,7 +12,8 @@ The bottom graph is load percent on a fixed 0–100 scale. Its time axis
 is logarithmic, from 24 h on the left to now on the right. Ticks are
 green while the battery is charging, red while it is discharging, and
 cyan while it is doing neither. Charge mins and disch mins count time
-in those states since this screen started.
+in those states since the last tally reset (POST /api/v1/tallies/reset).
+Totals persist across script restarts.
 """
 import collections
 import datetime
@@ -1042,28 +1043,78 @@ def close_port(ser):
     return None
 
 
-class Activity:
-    """Seconds spent charging or discharging since this screen started."""
+TALLIES_FILE = os.path.expanduser("~/powhvm6-tallies.json")
 
-    def __init__(self):
+
+class Activity:
+    """Seconds spent charging or discharging since the last tally reset.
+
+    Totals and the reset time are saved to TALLIES_FILE so they survive a
+    script restart. POST /api/v1/tallies/reset zeros the counters and
+    records a new baseline; it never touches the inverter or event history.
+    """
+
+    def __init__(self, path=None):
+        self.path = path or TALLIES_FILE
         self.charge_s = 0.0
         self.disch_s = 0.0
+        self.since = time.time()
         self.last_t = None
         self.last_c = 0
         self.last_d = 0
+        self._lock = threading.Lock()
 
     def note(self, stamp: float, charge: float, discharge: float) -> None:
-        if self.last_t is not None:
-            dt = stamp - self.last_t
-            # Skip outages so a dead link is not counted as charge time.
-            if 0 < dt <= 15:
-                if self.last_c > self.last_d and self.last_c > 0:
-                    self.charge_s += dt
-                elif self.last_d > self.last_c and self.last_d > 0:
-                    self.disch_s += dt
-        self.last_t = stamp
-        self.last_c = charge
-        self.last_d = discharge
+        with self._lock:
+            if self.last_t is not None:
+                dt = stamp - self.last_t
+                # Skip outages so a dead link is not counted as charge time.
+                if 0 < dt <= 15:
+                    if self.last_c > self.last_d and self.last_c > 0:
+                        self.charge_s += dt
+                    elif self.last_d > self.last_c and self.last_d > 0:
+                        self.disch_s += dt
+            self.last_t = stamp
+            self.last_c = charge
+            self.last_d = discharge
+
+    def reset(self) -> float:
+        """Zero the counters and start a new baseline. Keeps the last sample."""
+        with self._lock:
+            self.charge_s = 0.0
+            self.disch_s = 0.0
+            self.since = time.time()
+            return self.since
+
+    def values(self):
+        with self._lock:
+            return self.charge_s, self.disch_s, self.since
+
+    def load(self) -> None:
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            charge_s = float(d.get("charge_s") or 0)
+            disch_s = float(d.get("disch_s") or 0)
+            since = d.get("since")
+            with self._lock:
+                self.charge_s = charge_s
+                self.disch_s = disch_s
+                if since is not None:
+                    self.since = float(since)
+        except (OSError, ValueError, TypeError):
+            pass
+
+    def save(self) -> None:
+        with self._lock:
+            d = {"charge_s": self.charge_s, "disch_s": self.disch_s, "since": self.since}
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, self.path)
+        except OSError:
+            pass
 
     @staticmethod
     def fmt(seconds: float) -> str:
@@ -1265,7 +1316,12 @@ api_state = {
     "last_ok": None,
     "charge_s": 0.0,
     "disch_s": 0.0,
+    "tallies_since": time.time(),
 }
+
+# Module-level so POST /api/v1/tallies/reset can zero the same counters the
+# poll loop updates. Loaded from TALLIES_FILE at startup in main().
+activity = Activity()
 api_lock = threading.Lock()
 
 
@@ -1285,6 +1341,7 @@ def snapshot_now() -> dict:
         last_ok = api_state["last_ok"]
         charge_s = api_state["charge_s"]
         disch_s = api_state["disch_s"]
+        tallies_since = api_state["tallies_since"]
         feed_api = feed.api()
         link_api = link_stats.api()
     link = last_ok is not None and (time.time() - last_ok) <= 10.0
@@ -1318,9 +1375,32 @@ def snapshot_now() -> dict:
             {"latency_ms": lat2, "drops": drops2, "error": err2},
         ],
         "fields": fields,
+        "tallies": {
+            "charge_s": round(charge_s, 1),
+            "disch_s": round(disch_s, 1),
+            "since": iso_local(tallies_since),
+            "since_epoch": tallies_since,
+        },
         **feed_api,
         **link_api,
         "history": downsample_history(),
+    }
+
+
+def reset_tallies() -> dict:
+    """Zero the Charging/Discharging minute counters. Never touches the inverter."""
+    since = activity.reset()
+    activity.save()
+    with api_lock:
+        api_state["charge_s"] = 0.0
+        api_state["disch_s"] = 0.0
+        api_state["tallies_since"] = since
+    return {
+        "ok": True,
+        "charge_s": 0.0,
+        "disch_s": 0.0,
+        "since": iso_local(since),
+        "since_epoch": since,
     }
 
 
@@ -1913,6 +1993,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/events/<id>/history?limit=N",
                         "POST /api/v1/events/<id>/update|pause|resume|reset|delete",
                         "GET /api/v1/logs?name=chargectl|writes&lines=N",
+                        "POST /api/v1/tallies/reset",
                     ],
                 },
             )
@@ -1923,6 +2004,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/api/v1/events" or path.startswith("/api/v1/events/"):
             self._post_events(path)
+            return
+        if path == "/api/v1/tallies/reset":
+            self._post_tallies_reset()
             return
         if path != "/api/v1/set":
             self._json(404, {"error": "not found"})
@@ -1988,6 +2072,26 @@ class ApiHandler(BaseHTTPRequestHandler):
             write_lock.release()
 
 
+    def _post_tallies_reset(self) -> None:
+        """Zero Charging/Discharging minute totals. Never touches the inverter."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._json(415, {"ok": False, "message": "Content-Type must be application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length < 0 or length > 1024:
+            self._json(400, {"ok": False, "message": "bad body length"})
+            return
+        if length > 0:
+            self.rfile.read(length)
+        try:
+            self._json(200, reset_tallies())
+        except Exception as exc:
+            self._json(500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"})
+
     def _post_events(self, path) -> None:
         """Event trackers only touch the Pi's own database, never the inverter."""
         ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
@@ -2039,6 +2143,12 @@ def discovery_thread() -> None:
 
 def main() -> None:
     global events_engine
+    activity.load()
+    charge_s, disch_s, since = activity.values()
+    with api_lock:
+        api_state["charge_s"] = charge_s
+        api_state["disch_s"] = disch_s
+        api_state["tallies_since"] = since
     try:
         events_engine = EventEngine()
     except Exception as exc:
@@ -2053,7 +2163,7 @@ def main() -> None:
     lat2 = None
     drops1 = 0
     drops2 = 0
-    activity = Activity()
+    last_tally_save = time.monotonic()
     charge_field = next(field for field in FIELDS if field.label == "Charging")
     disch_field = next(field for field in FIELDS if field.label == "Discharging")
     while True:
@@ -2113,15 +2223,20 @@ def main() -> None:
                 link_stats.drop()
                 link_stats.drop()
             ser = close_port(ser)
-        charge_field.value = Activity.fmt(activity.charge_s)
-        disch_field.value = Activity.fmt(activity.disch_s)
+        charge_s, disch_s, _since = activity.values()
+        charge_field.value = Activity.fmt(charge_s)
+        disch_field.value = Activity.fmt(disch_s)
         with api_lock:
             api_state["lat1"], api_state["drops1"], api_state["err1"] = lat1, drops1, err1
             api_state["lat2"], api_state["drops2"], api_state["err2"] = lat2, drops2, err2
-            api_state["charge_s"] = activity.charge_s
-            api_state["disch_s"] = activity.disch_s
+            api_state["charge_s"] = charge_s
+            api_state["disch_s"] = disch_s
             if not err1:
                 api_state["last_ok"] = time.time()
+        now_mono = time.monotonic()
+        if now_mono - last_tally_save >= 60:
+            activity.save()
+            last_tally_save = now_mono
         size = shutil.get_terminal_size((126, 34))
         # No trailing newline: a full pane plus print()'s newline scrolls
         # the title off the top of the HDMI console.

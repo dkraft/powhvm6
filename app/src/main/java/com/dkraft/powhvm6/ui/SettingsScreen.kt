@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -39,6 +40,7 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 @Composable
 fun SettingsScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
     var hostText by remember { mutableStateOf(vm.settings.host) }
+    var confirmReset by remember { mutableStateOf(false) }
 
     LazyColumn(
         modifier = modifier,
@@ -128,6 +130,31 @@ fun SettingsScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
+                    Text("Charge / discharge tallies", style = MaterialTheme.typography.titleMedium)
+                    Text(
+                        "The Charging and Discharging times on the Live tab count minutes in each state since the last reset. This does not change inverter settings or event history.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                    )
+                    if (vm.settings.host.isEmpty()) {
+                        Spacer(Modifier.height(8.dp))
+                        Text("Connect to the Pi first.", style = MaterialTheme.typography.bodyMedium)
+                    } else {
+                        TextButton(
+                            onClick = { confirmReset = true },
+                            enabled = !vm.tallyBusy
+                        ) { Text("Reset charge/discharge tallies") }
+                        vm.tallyMessage?.let {
+                            Text(it, style = MaterialTheme.typography.bodyMedium)
+                        }
+                    }
+                }
+            }
+        }
+
+        item {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(modifier = Modifier.padding(16.dp)) {
                     Text("Night mode", style = MaterialTheme.typography.titleMedium)
                     Text(
                         "System follows your phone's dark theme setting.",
@@ -184,6 +211,28 @@ fun SettingsScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
                 }
             }
         }
+    }
+
+    if (confirmReset) {
+        AlertDialog(
+            onDismissRequest = { if (!vm.tallyBusy) confirmReset = false },
+            title = { Text("Reset charge/discharge tallies?") },
+            text = {
+                Text("Charging and Discharging times on the Live tab go back to zero and start counting from now. Event history and inverter settings are not changed.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        vm.resetTallies()
+                        confirmReset = false
+                    },
+                    enabled = !vm.tallyBusy
+                ) { Text("Reset", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmReset = false }, enabled = !vm.tallyBusy) { Text("Cancel") }
+            }
+        )
     }
 }
 

@@ -414,6 +414,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Charge/discharge tallies (Pi counters, not inverter settings) ----
+
+    var tallyMessage by mutableStateOf<String?>(null)
+        private set
+    var tallyBusy by mutableStateOf(false)
+        private set
+
+    fun resetTallies() {
+        viewModelScope.launch {
+            tallyBusy = true
+            tallyMessage = null
+            try {
+                onRoute { Api.resetTallies(it) }
+                tallyMessage = "Charging and discharging times are back at zero."
+            } catch (e: Exception) {
+                tallyMessage = msg(e)
+            }
+            tallyBusy = false
+        }
+    }
+
     // ---- Pi logs (read-only) ----
 
     var logName by mutableStateOf<String?>(null)

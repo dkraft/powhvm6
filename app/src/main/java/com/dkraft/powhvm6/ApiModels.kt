@@ -165,7 +165,27 @@ object Api {
         conn.requestMethod = "GET"
         return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
     }
+
+    /** Zero the Charging/Discharging minute counters on the Pi. Never writes inverter settings. */
+    fun resetTallies(host: String): JSONObject {
+        val conn = java.net.URL("http://$host/api/v1/tallies/reset").openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 4000
+        conn.readTimeout = 6000
+        conn.requestMethod = "POST"
+        conn.doOutput = true
+        conn.setRequestProperty("Content-Type", "application/json")
+        conn.outputStream.use { it.write("{}".toByteArray()) }
+        val code = conn.responseCode
+        val text = (if (code in 200..299) conn.inputStream else conn.errorStream ?: conn.inputStream)
+            .bufferedReader().use { it.readText() }
+        val o = runCatching { JSONObject(text) }.getOrNull()
+        if (code == 404) throw TalliesUnsupported("This Pi script can't reset tallies yet. Update hdmi-inverter.py on the Pi.")
+        if (code !in 200..299) throw Exception(o?.optString("message")?.takeIf { it.isNotEmpty() } ?: "HTTP $code")
+        return o ?: throw Exception("Bad reply from the Pi")
+    }
 }
+
+class TalliesUnsupported(msg: String) : Exception(msg)
 
 
 

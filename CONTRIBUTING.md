@@ -38,7 +38,7 @@ App sources:
 | `Theme.kt` | Material 3 theme (System/Dark/Light). |
 | `ui/DashboardScreen.kt` | Grouped field cards and the shared load graph (used by the Graph tab). A tile is tappable when its field id matches an enabled registry setting's `field_id`. |
 | `ui/GraphScreen.kt` | Graph tab: load-% history plus a charge / idle / discharge state track. |
-| `ui/SettingsScreen.kt` | Field visibility, theme, temperature unit, host entry, the "Inverter settings" list from the registry, and log access. |
+| `ui/SettingsScreen.kt` | Field visibility, theme, temperature unit, host entry, the "Inverter settings" list from the registry, log access, and charge/discharge tally reset. |
 | `ui/LogScreen.kt` | Read-only viewer for the Pi charge-controller and write logs. |
 | `ui/SettingEditor.kt` | Edit dialog: pick from the Pi-supplied options, confirm, write, show the readback. |
 | `ui/SearchScreen.kt` | LAN search results. |
