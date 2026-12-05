@@ -87,7 +87,7 @@ fun DashboardScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         if (vm.isFieldVisible(feed.id)) groups.getOrPut(feed.group) { mutableListOf() }.add(0, feed)
     }
 
-    // Counted SoC (remaining Ah / capacity) in Battery; "uncalibrated" until a calibration run.
+    // Counted SoC sits in the Live card next to Load power (same size). Hidden if the toggle is off.
     com.dkraft.powhvm6.socField(snap.socCounted)?.let { sf ->
         if (vm.isFieldVisible(sf.id)) groups.getOrPut(sf.group) { mutableListOf() }.add(sf)
     }
@@ -193,7 +193,7 @@ fun loadColor(pct: Double?): Color {
 private fun fieldNumber(f: Field?): Double? =
     f?.number ?: f?.text?.let { Regex("""-?\d+(\.\d+)?""").find(it)?.value?.toDoubleOrNull() }
 
-/** Live card: big colour-coded Load power at the top left, Load percent beside it, then the rest. */
+/** Live card: big colour-coded Load power at the top left, counted SoC beside it (same size), then the rest. */
 @Composable
 fun LiveCard(
     groupName: String,
@@ -203,8 +203,10 @@ fun LiveCard(
 ) {
     val power = fields.firstOrNull { it.id == "load_power" }
     val pctField = fields.firstOrNull { it.id == "load_percent" }
+    val soc = fields.firstOrNull { it.id == "soc_counted" }
     if (power == null) { GroupCard(groupName, fields, editable, onEdit); return }
-    val rest = fields.filter { it.id != "load_power" && it.id != "load_percent" }
+    // When SoC is shown next to Power, Load percent drops into the smaller grid so both big tiles stay the same size.
+    val rest = fields.filter { it.id != "load_power" && it.id != "soc_counted" && (soc == null || it.id != "load_percent") }
     val target = loadColor(fieldNumber(pctField))
     val color by androidx.compose.animation.animateColorAsState(
         targetValue = if (target == Color.Unspecified) MaterialTheme.colorScheme.onSurface else target,
@@ -225,37 +227,73 @@ fun LiveCard(
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                verticalAlignment = Alignment.Top
             ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
-                        .then(if (power.id in editable) Modifier.clickable { onEdit(power.id) } else Modifier)
-                        .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = 8.dp)
-                ) {
-                    Text(
-                        text = power.label,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                BigLiveTile(
+                    field = power,
+                    modifier = Modifier.weight(1f),
+                    valueColor = color,
+                    editable = power.id in editable,
+                    onEdit = onEdit
+                )
+                if (soc != null) {
+                    BigLiveTile(
+                        field = soc,
+                        modifier = Modifier.weight(1f),
+                        editable = soc.id in editable,
+                        onEdit = onEdit
                     )
-                    Text(
-                        text = power.text,
-                        style = MaterialTheme.typography.displaySmall,
-                        fontWeight = FontWeight.Bold,
-                        color = color,
-                        maxLines = 1
-                    )
-                }
-                if (pctField != null) {
+                } else if (pctField != null) {
                     FieldCell(pctField, modifier = Modifier.weight(1f), editable = pctField.id in editable, onEdit = onEdit)
                 } else Spacer(Modifier.weight(1f))
             }
-            if (rest.isNotEmpty()) {
+            if (soc != null && pctField != null) {
+                Spacer(Modifier.height(8.dp))
+                FieldGrid(listOf(pctField) + rest, editable, onEdit)
+            } else if (rest.isNotEmpty()) {
                 Spacer(Modifier.height(8.dp))
                 FieldGrid(rest, editable, onEdit)
             }
+        }
+    }
+}
+
+/** Half-width tile matching Load power: large value, optional sub line under it (uncalibrated / waiting / Ah). */
+@Composable
+private fun BigLiveTile(
+    field: Field,
+    modifier: Modifier = Modifier,
+    valueColor: Color = Color.Unspecified,
+    editable: Boolean = false,
+    onEdit: (String) -> Unit = {}
+) {
+    Column(
+        modifier = modifier
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (editable) Modifier.clickable { onEdit(field.id) } else Modifier)
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f), RoundedCornerShape(8.dp))
+            .padding(horizontal = 10.dp, vertical = 8.dp)
+    ) {
+        Text(
+            text = field.label,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+            maxLines = 1
+        )
+        Text(
+            text = field.text,
+            style = MaterialTheme.typography.displaySmall,
+            fontWeight = FontWeight.Bold,
+            color = valueColor,
+            maxLines = 1
+        )
+        if (field.sub != null) {
+            Text(
+                text = field.sub,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f),
+                maxLines = 2
+            )
         }
     }
 }

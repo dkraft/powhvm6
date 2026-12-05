@@ -39,7 +39,7 @@ App sources:
 | `ui/DashboardScreen.kt` | Grouped field cards and the shared load graph (used by the Graph tab). A tile is tappable when its field id matches an enabled registry setting's `field_id`. |
 | `ui/GraphScreen.kt` | Graph tab: load-% history plus a charge / idle / discharge state track. |
 | `Cycles.kt`, `ui/CycleGraphs.kt` | `/cycles/last` models and HTTP; Graph tab cards for the last calibration (graph 2) and last consumption cycle (graph 3): summary line, battery W chart and pack V chart sharing one touch cursor. |
-| `Calibration.kt`, `ui/CalibrationUi.kt` | Calibration status/start/cancel HTTP and models, counted-SoC tile; Settings card with Start button, confirm dialog listing every write, status and Cancel (also on Live while a run is active). |
+| `Calibration.kt`, `ui/CalibrationUi.kt` | Calibration status/start/cancel HTTP and models, counted-SoC tile (Live card, next to Load power as of v1.19); Settings card with Start button, confirm dialog listing every write, status and Cancel (also on Live while a run is active). |
 | `ui/ChartCursor.kt` | Reusable touch cursor for every chart: time-anchored hairline, value flag, tap/drag input. Graph 2 and 3 (v1.17) reuse it. |
 | `ui/SettingsScreen.kt` | Field visibility, theme, temperature unit, host entry, the "Inverter settings" list from the registry, log access, and charge/discharge tally reset. |
 | `ui/LogScreen.kt` | Read-only viewer for the Pi charge-controller and write logs. |

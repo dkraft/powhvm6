@@ -204,14 +204,14 @@ object CalibrationApi {
     }
 }
 
-/** Battery-group tile: counted SoC, "uncalibrated" until a calibration has measured capacity. */
+/** Live-group tile: counted SoC, shown next to Load power. "uncalibrated" until a calibration has measured capacity. */
 fun socField(s: SocCounted?): Field? {
     s ?: return null
     val text = s.pct?.let { "${Math.round(it)} %" } ?: "—"
     val sub = when {
         !s.synced -> "waiting for a full charge"
-        !s.calibrated -> "uncalibrated (200 Ah nominal)"
+        !s.calibrated -> "uncalibrated · 200 Ah nom."
         else -> "of ${Math.round(s.capacityAh)} Ah measured"
     }
-    return Field("soc_counted", "SoC (counted)", "battery", text, s.pct, sub = sub)
+    return Field("soc_counted", "SoC (counted)", "live", text, s.pct, sub = sub)
 }
