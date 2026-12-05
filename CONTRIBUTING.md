@@ -38,6 +38,7 @@ App sources:
 | `Theme.kt` | Material 3 theme (System/Dark/Light). |
 | `ui/DashboardScreen.kt` | Grouped field cards and the shared load graph (used by the Graph tab). A tile is tappable when its field id matches an enabled registry setting's `field_id`. |
 | `ui/GraphScreen.kt` | Graph tab: load-% history plus a charge / idle / discharge state track. |
+| `ui/ChartCursor.kt` | Reusable touch cursor for every chart: time-anchored hairline, value flag, tap/drag input. Graph 2 and 3 (v1.17) reuse it. |
 | `ui/SettingsScreen.kt` | Field visibility, theme, temperature unit, host entry, the "Inverter settings" list from the registry, log access, and charge/discharge tally reset. |
 | `ui/LogScreen.kt` | Read-only viewer for the Pi charge-controller and write logs. |
 | `ui/SettingEditor.kt` | Edit dialog: pick from the Pi-supplied options, confirm, write, show the readback. |
@@ -77,7 +78,10 @@ The app's AC Feed tile (toggle id `feed`) (Status card) shows green OK, red "Dow
 
 | `GET /api/v1/events` | `{api_version, now, last_sample, keep_days, metrics[{id,label,unit}], defaults{...}, trackers[]}`. Tracker: `id,name,metric,metric_label,unit,start_op,start_value,min_s,end_op,end_value,end_hold_s,max_s,enabled,summary,count,kwh,total_s,since,since_epoch` + live `candidate,running,ending,elapsed_s,live_peak,live_kwh,live_value` + `last_event`. |
 | `GET /api/v1/events/<id>` · `/history?limit=N` | One tracker; history is `{tracker,total_events,events[{id,start,end,start_epoch,end_epoch,duration_s,peak,avg,kwh,truncated}]}` (limit default 50, max 1000). |
+| `GET /api/v1/energy` · `/energy/minutes?minutes=N` | `{now{batt_v,charge_a,discharge_a,batt_in_w,batt_out_w,batt_net_w,load_w,pv_w}, today/last_7d/all_time{wh_in,wh_out,wh_load,wh_pv,since}, retention_days, minutes_stored, oldest_minute, db_ok}`; minutes: up to 10080 one-minute rows `{ts,v,v_min,v_max,in_w,out_w,load_w,pv_w,load_pct,chg_a,dis_a,wh_*}` (default 180). `/now` also has `energy{batt_in_w,batt_out_w,load_w,pv_w,wh_in_today,wh_out_today,load_wh_today,pv_wh_today}`; history points gain `batt_v,load_w,pv_w`. |
 | `POST /api/v1/events` · `/events/<id>/update\|pause\|resume\|reset\|delete` | JSON only, body ≤ 4096 bytes. Create returns 201; 404 unknown tracker, 422 validation error. `update` merges fields; `reset` zeroes count/kWh/time and sets `since`, keeps history; `delete` also deletes its events. |
+
+**Energy meter** (`EnergyMeter`, v1.16+): fed from the poll loop on every good block-0 read (~2 s). Read-only with respect to the inverter. Battery W in = pack V × charge A, W out = pack V × discharge A (so it is battery-side, not AC). Wh are a trapezoid integral held in RAM, gaps > 15 s are skipped. Each wall-clock minute is written once to SQLite `~pi/powhvm6-energy.db` (WAL, `synchronous=NORMAL`, about 1 small row per minute; tables `energy_minute`, `energy_totals`); a partial minute is flushed on SIGTERM/SIGHUP and merged if the script restarts within the same minute. Rows older than 90 days are pruned hourly and all-time totals are kept separately. On start the last 24 h of stored minutes seed the in-RAM Graph history (30 samples per minute) so the Graph tab survives a restart. A DB failure only disables persistence; the poll loop never stops.
 
 **Events engine** (`EventEngine`, v1.12+): fed from the poll loop on every good block-0 read (~2 s). Read-only with respect to the inverter. State is in SQLite `~pi/powhvm6-events.db` (WAL; tables `trackers`, `events`, `meta`). A tracker starts a candidate when `metric <start_op> start_value`, counts once it has lasted `min_s`, and ends when `metric <end_op> end_value` has held `end_hold_s` (end time and kWh are taken at the first ending sample, so the start/end gap gives hysteresis). Energy is a trapezoid integral of W metrics (gaps > 15 s are skipped). `max_s` closes an event as `truncated` and latches until the end condition is seen. A > 120 s data gap closes an active event at its last sample. Per-tracker totals (`count`, `kwh`, `total_s`, `since`) live in the `trackers` row, are incremented once per finished event, and change only on reset: pruning history never touches them, and they are never recomputed from `events`. `synchronous=FULL` (v1.13) so a finished event's totals survive a power cut. Since v1.13 an event in progress is checkpointed every 10 s to `meta` (`live:<id>`); after a script restart it resumes (seconds missed during the restart aren't integrated) or, if the restart took > 120 s, closes at its last checkpointed sample and still counts. History older than 90 days is pruned hourly. "Well pump" is seeded once on first start.
 
@@ -198,3 +202,16 @@ $BT/apksigner verify --print-certs powhvm6-<version>.apk
 * `diagnostics` in `/settings` refreshes every 10 min and after writes (see §3); check `settings_probe_time`.
 * Before the registry loads, `MainViewModel.editableFieldIds()` falls back to `max_charge` and `ac_chg_max`, so those tiles give an "update the Pi" message on old scripts.
 * Program 13 (back to battery, 5026) isn't editable yet. In SBU mode it interacts with float: if float is below it, the pack may never rise back to it.
+
+
+## Planned: v1.18 battery calibration (notes, not built)
+
+Manual start only, David OKs each run. Never runs unattended.
+
+- Top: raise bulk/float to 57.0 V only during a run; charge at 10 A until the current tails to about 4 A.
+- Rests: at least 30 min, then end when dV < 10 mV over 10 min, cap 3 h. Rest at the top and again at the floor.
+- Discharge floor 48.0 V.
+- Abort on < 47.0 V, an inverter fault, grid loss, or 96 h.
+- Restore on finish or abort: bulk 53.6 V, float 53.2 V, AC charge 2 A, Utility first, Only solar, and restart chargectl.
+- Graph 3 is battery only (last full calibration cycle); graph 2 is the last consumption cycle.
+- A Power Queen balancer will be installed (balancing is fine while staying below 57.2 V).

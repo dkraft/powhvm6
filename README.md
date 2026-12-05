@@ -39,6 +39,7 @@ The same process that owns the serial port also runs an HTTP server and a UDP di
 | `POST http://<ip>:8088/api/v1/set` | Change one registry setting: `{"key": "...", "value": N}` (JSON only). Validated, written, read back. See [SETTINGS.md](SETTINGS.md) |
 | `GET http://<ip>:8088/api/v1/events` | Event trackers: rules, count/kWh since reset, live "running now" state, last event, metric list, form defaults |
 | `GET http://<ip>:8088/api/v1/events/<id>/history?limit=N` | One tracker's recorded events (start, duration, peak, avg, kWh), newest first; kept 90 days |
+| `GET http://<ip>:8088/api/v1/energy` | Battery energy meter: current W in/out (V × charge/discharge A), load and PV W, and Wh in/out/load/PV for today (Pi local midnight), last 7 days and all time. `/energy/minutes?minutes=N` gives the stored 1-minute rows. `/now` carries a compact `energy` summary |
 | `GET http://<ip>:8088/api/v1/logs?name=chargectl or writes&lines=N` | Last N lines of a whitelisted Pi log (charge-controller or inverter write log). Read-only; no path parameters |
 | `POST http://<ip>:8088/api/v1/tallies/reset` | Zero the Charging/Discharging minute counters and record a new baseline. Totals persist across script restarts. Never touches the inverter or event history |
 | `POST http://<ip>:8088/api/v1/events` | Create a tracker (JSON). `POST .../events/<id>/update\|pause\|resume\|reset\|delete` to change one. Never touches the inverter |

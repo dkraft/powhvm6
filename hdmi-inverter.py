@@ -14,6 +14,11 @@ green while the battery is charging, red while it is discharging, and
 cyan while it is doing neither. Charge mins and disch mins count time
 in those states since the last tally reset (POST /api/v1/tallies/reset).
 Totals persist across script restarts.
+
+Energy metering: battery watts in/out (volts x amps), load and PV watts,
+integrated to watt-hours and stored as one-minute rows in ~/powhvm6-energy.db
+(GET /api/v1/energy, GET /api/v1/energy/minutes, and an "energy" block in
+/api/v1/now). Read-only: nothing here writes to the inverter.
 """
 import collections
 import datetime
@@ -22,6 +27,7 @@ import math
 import os
 import queue
 import shutil
+import signal
 import socket
 import sqlite3
 import sys
@@ -1325,13 +1331,380 @@ activity = Activity()
 api_lock = threading.Lock()
 
 
-def remember(history, regs, activity: Activity) -> None:
+# ---------------------------------------------------------------------------
+# Energy metering (read-only with respect to the inverter).
+#
+# Every good block-0 poll (about every 2 s) gives battery volts, charge and
+# discharge amps, load W and PV W. Battery power in/out is volts x amps.
+# Watt-hours are integrated in RAM (trapezoid, gaps over ENERGY_MAX_GAP_S are
+# skipped) and flushed once a minute into ENERGY_DB as one aggregate row, so
+# the USB flash sees about one small write per minute. Rows older than
+# ENERGY_KEEP_DAYS are pruned; all-time totals live in their own row.
+# The minute rows also seed the 24 h history after a script restart.
+# ---------------------------------------------------------------------------
+ENERGY_DB = os.path.expanduser("~/powhvm6-energy.db")
+ENERGY_KEEP_DAYS = 90
+ENERGY_MAX_GAP_S = 15.0
+ENERGY_SEED_PER_MINUTE = 30     # 2 s samples that one stored minute stands for in the history deque
+ENERGY_MINUTES_MAX = 10080
+ENERGY_COLS = ("n", "dur_s", "wh_in", "wh_out", "wh_load", "wh_pv",
+               "in_w_min", "in_w_max", "out_w_min", "out_w_max",
+               "in_w_sum", "out_w_sum", "v_sum", "v_min", "v_max",
+               "load_w_sum", "load_w_max", "pv_w_sum", "pv_w_max",
+               "pct_sum", "chg_a_sum", "dis_a_sum")
+ENERGY_WH = ("wh_in", "wh_out", "wh_load", "wh_pv")
+
+
+def local_midnight(ts: float) -> float:
+    d = datetime.datetime.fromtimestamp(ts)
+    return d.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+
+
+class EnergyMeter:
+    """Battery/load/PV watts and watt-hours, aggregated per minute in SQLite."""
+
+    def __init__(self, path=None):
+        self.path = path or ENERGY_DB
+        self._lock = threading.RLock()
+        self.db = None
+        self.error = None
+        self.cur = None            # open one-minute bucket
+        self.last_mono = None
+        self.last_w = None         # (in_w, out_w, load_w, pv_w) of the previous sample
+        self.latest = None
+        self.tot = {k: 0.0 for k in ENERGY_WH}
+        self.tot_since = time.time()
+        self._cache = {}
+        self._last_prune = 0.0
+        try:
+            self._open()
+        except Exception as exc:
+            self.db = None
+            self.error = f"{type(exc).__name__}: {exc}"
+            print(f"  energy db disabled: {self.error}", flush=True)
+
+    # -- storage -------------------------------------------------------
+    def _open(self) -> None:
+        db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        # NORMAL: a power cut can lose the last minute, never corrupt; far fewer fsyncs than FULL.
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS energy_minute (
+                ts INTEGER PRIMARY KEY,
+                n INTEGER NOT NULL, dur_s REAL NOT NULL,
+                wh_in REAL NOT NULL, wh_out REAL NOT NULL, wh_load REAL NOT NULL, wh_pv REAL NOT NULL,
+                in_w_min REAL, in_w_max REAL, out_w_min REAL, out_w_max REAL,
+                in_w_sum REAL, out_w_sum REAL,
+                v_sum REAL, v_min REAL, v_max REAL,
+                load_w_sum REAL, load_w_max REAL, pv_w_sum REAL, pv_w_max REAL,
+                pct_sum REAL, chg_a_sum REAL, dis_a_sum REAL);
+            CREATE TABLE IF NOT EXISTS energy_totals (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                since REAL NOT NULL,
+                wh_in REAL NOT NULL, wh_out REAL NOT NULL, wh_load REAL NOT NULL, wh_pv REAL NOT NULL);
+        """)
+        row = db.execute("SELECT * FROM energy_totals WHERE id=1").fetchone()
+        if row is None:
+            db.execute("INSERT INTO energy_totals (id, since, wh_in, wh_out, wh_load, wh_pv)"
+                       " VALUES (1, ?, 0, 0, 0, 0)", (time.time(),))
+            row = db.execute("SELECT * FROM energy_totals WHERE id=1").fetchone()
+        self.tot = {k: float(row[k]) for k in ENERGY_WH}
+        self.tot_since = float(row["since"])
+        self.db = db
+        self.prune(time.time())
+
+    def prune(self, wall: float) -> None:
+        self._last_prune = wall
+        if self.db is None:
+            return
+        try:
+            cutoff = int(wall - ENERGY_KEEP_DAYS * 86400)
+            with self._lock:
+                self.db.execute("DELETE FROM energy_minute WHERE ts < ?", (cutoff,))
+        except Exception:
+            pass
+
+    # -- sampling ------------------------------------------------------
+    @staticmethod
+    def _new_bucket(minute: int) -> dict:
+        return {"ts": minute, "n": 0, "dur_s": 0.0,
+                "wh_in": 0.0, "wh_out": 0.0, "wh_load": 0.0, "wh_pv": 0.0,
+                "in_w_min": None, "in_w_max": None, "out_w_min": None, "out_w_max": None,
+                "in_w_sum": 0.0, "out_w_sum": 0.0,
+                "v_sum": 0.0, "v_min": None, "v_max": None,
+                "load_w_sum": 0.0, "load_w_max": None, "pv_w_sum": 0.0, "pv_w_max": None,
+                "pct_sum": 0.0, "chg_a_sum": 0.0, "dis_a_sum": 0.0}
+
+    @staticmethod
+    def _lo(a, b):
+        return b if a is None else min(a, b)
+
+    @staticmethod
+    def _hi(a, b):
+        return b if a is None else max(a, b)
+
+    def note(self, mono: float, wall: float, volts: float, charge_a: float, discharge_a: float,
+             load_w: float, pv_w: float, load_pct: float = 0.0) -> None:
+        in_w = volts * charge_a
+        out_w = volts * discharge_a
+        with self._lock:
+            self.latest = {"wall": wall, "mono": mono, "batt_v": volts, "charge_a": charge_a,
+                           "discharge_a": discharge_a, "batt_in_w": in_w, "batt_out_w": out_w,
+                           "load_w": load_w, "pv_w": pv_w}
+            minute = int(wall // 60) * 60
+            if self.cur is not None and self.cur["ts"] != minute:
+                self._flush_locked()
+            if self.cur is None:
+                self.cur = self._new_bucket(minute)
+            b = self.cur
+            b["n"] += 1
+            b["in_w_sum"] += in_w
+            b["out_w_sum"] += out_w
+            b["v_sum"] += volts
+            b["load_w_sum"] += load_w
+            b["pv_w_sum"] += pv_w
+            b["pct_sum"] += load_pct
+            b["chg_a_sum"] += charge_a
+            b["dis_a_sum"] += discharge_a
+            b["in_w_min"] = self._lo(b["in_w_min"], in_w)
+            b["in_w_max"] = self._hi(b["in_w_max"], in_w)
+            b["out_w_min"] = self._lo(b["out_w_min"], out_w)
+            b["out_w_max"] = self._hi(b["out_w_max"], out_w)
+            b["v_min"] = self._lo(b["v_min"], volts)
+            b["v_max"] = self._hi(b["v_max"], volts)
+            b["load_w_max"] = self._hi(b["load_w_max"], load_w)
+            b["pv_w_max"] = self._hi(b["pv_w_max"], pv_w)
+            if self.last_mono is not None and self.last_w is not None:
+                dt = mono - self.last_mono
+                if 0 < dt <= ENERGY_MAX_GAP_S:
+                    p_in, p_out, p_load, p_pv = self.last_w
+                    b["wh_in"] += (p_in + in_w) / 2.0 * dt / 3600.0
+                    b["wh_out"] += (p_out + out_w) / 2.0 * dt / 3600.0
+                    b["wh_load"] += (p_load + load_w) / 2.0 * dt / 3600.0
+                    b["wh_pv"] += (p_pv + pv_w) / 2.0 * dt / 3600.0
+                    b["dur_s"] += dt
+            self.last_mono = mono
+            self.last_w = (in_w, out_w, load_w, pv_w)
+
+    def tick(self, wall: float) -> None:
+        """Flush a finished minute even when no sample arrives (link down); prune hourly."""
+        with self._lock:
+            if self.cur is not None and self.cur["ts"] != int(wall // 60) * 60:
+                self._flush_locked()
+            if wall - self._last_prune >= 3600:
+                self.prune(wall)
+
+    def flush_partial(self) -> None:
+        """Write the open minute now (script exit). A restart in the same minute merges into the row."""
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        b = self.cur
+        self.cur = None
+        if b is None or b["n"] == 0:
+            return
+        for k in ENERGY_WH:
+            self.tot[k] += b[k]
+        self._cache.clear()
+        if self.db is None:
+            return
+        try:
+            cols = ("ts",) + ENERGY_COLS
+            ph = ",".join("?" for _ in cols)
+            merge = ", ".join([
+                *(f"{c}={c}+excluded.{c}" for c in ("n", "dur_s", *ENERGY_WH,
+                                                   "in_w_sum", "out_w_sum", "v_sum", "load_w_sum",
+                                                   "pv_w_sum", "pct_sum", "chg_a_sum", "dis_a_sum")),
+                *(f"{c}=MIN({c},excluded.{c})" for c in ("in_w_min", "out_w_min", "v_min")),
+                *(f"{c}=MAX({c},excluded.{c})" for c in ("in_w_max", "out_w_max", "v_max",
+                                                        "load_w_max", "pv_w_max")),
+            ])
+            self.db.execute("BEGIN")
+            try:
+                self.db.execute(
+                    f"INSERT INTO energy_minute ({','.join(cols)}) VALUES ({ph})"
+                    f" ON CONFLICT(ts) DO UPDATE SET {merge}",
+                    [b["ts"], *[b[c] for c in ENERGY_COLS]])
+                self.db.execute(
+                    "UPDATE energy_totals SET wh_in=wh_in+?, wh_out=wh_out+?, wh_load=wh_load+?,"
+                    " wh_pv=wh_pv+? WHERE id=1",
+                    (b["wh_in"], b["wh_out"], b["wh_load"], b["wh_pv"]))
+                self.db.execute("COMMIT")
+            except Exception:
+                self.db.execute("ROLLBACK")
+                raise
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    # -- queries -------------------------------------------------------
+    def _sum_since(self, since_ts: float) -> dict:
+        """Wh since `since_ts` (stored minutes plus the open one)."""
+        key = int(since_ts)
+        with self._lock:
+            base = self._cache.get(key)
+            if base is None:
+                base = {k: 0.0 for k in ENERGY_WH}
+                if self.db is not None:
+                    try:
+                        row = self.db.execute(
+                            "SELECT COALESCE(SUM(wh_in),0) a, COALESCE(SUM(wh_out),0) b,"
+                            " COALESCE(SUM(wh_load),0) c, COALESCE(SUM(wh_pv),0) d"
+                            " FROM energy_minute WHERE ts >= ?", (int(since_ts // 60) * 60,)).fetchone()
+                        base = {"wh_in": row["a"], "wh_out": row["b"], "wh_load": row["c"], "wh_pv": row["d"]}
+                    except Exception as exc:
+                        self.error = f"{type(exc).__name__}: {exc}"
+                self._cache[key] = base
+            out = dict(base)
+            if self.cur is not None and self.cur["ts"] >= int(since_ts // 60) * 60:
+                for k in ENERGY_WH:
+                    out[k] += self.cur[k]
+            return out
+
+    def all_time(self) -> dict:
+        with self._lock:
+            out = dict(self.tot)
+            if self.cur is not None:
+                for k in ENERGY_WH:
+                    out[k] += self.cur[k]
+            return out
+
+    @staticmethod
+    def _r(d: dict) -> dict:
+        return {k: round(v, 2) for k, v in d.items()}
+
+    def summary(self, wall=None) -> dict:
+        """Compact block for /api/v1/now."""
+        wall = time.time() if wall is None else wall
+        with self._lock:
+            lat = dict(self.latest) if self.latest else None
+        today = self._sum_since(local_midnight(wall))
+        return {
+            "batt_in_w": None if lat is None else round(lat["batt_in_w"], 1),
+            "batt_out_w": None if lat is None else round(lat["batt_out_w"], 1),
+            "load_w": None if lat is None else round(lat["load_w"], 1),
+            "pv_w": None if lat is None else round(lat["pv_w"], 1),
+            "wh_in_today": round(today["wh_in"], 2),
+            "wh_out_today": round(today["wh_out"], 2),
+            "load_wh_today": round(today["wh_load"], 2),
+            "pv_wh_today": round(today["wh_pv"], 2),
+        }
+
+    def api(self, wall=None) -> dict:
+        """Full GET /api/v1/energy payload."""
+        wall = time.time() if wall is None else wall
+        with self._lock:
+            lat = dict(self.latest) if self.latest else None
+            err = self.error
+            have_db = self.db is not None
+        now = None
+        if lat is not None:
+            now = {"time": iso_local(lat["wall"]), "age_s": round(wall - lat["wall"], 1),
+                   "batt_v": round(lat["batt_v"], 1), "charge_a": lat["charge_a"],
+                   "discharge_a": lat["discharge_a"],
+                   "batt_in_w": round(lat["batt_in_w"], 1), "batt_out_w": round(lat["batt_out_w"], 1),
+                   "batt_net_w": round(lat["batt_in_w"] - lat["batt_out_w"], 1),
+                   "load_w": round(lat["load_w"], 1), "pv_w": round(lat["pv_w"], 1)}
+        mid = local_midnight(wall)
+        rows = 0
+        oldest = None
+        if have_db:
+            try:
+                with self._lock:
+                    r = self.db.execute("SELECT COUNT(*) c, MIN(ts) m FROM energy_minute").fetchone()
+                rows, oldest = r["c"], r["m"]
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "now": now,
+            "today": {**self._r(self._sum_since(mid)), "since": iso_local(mid)},
+            "last_7d": {**self._r(self._sum_since(wall - 7 * 86400)), "since": iso_local(wall - 7 * 86400)},
+            "all_time": {**self._r(self.all_time()), "since": iso_local(self.tot_since)},
+            "retention_days": ENERGY_KEEP_DAYS,
+            "minutes_stored": rows,
+            "oldest_minute": iso_local(oldest) if oldest else None,
+            "db_ok": have_db and err is None,
+            "error": err,
+        }
+
+    def minutes(self, count: int, wall=None) -> dict:
+        """Recent one-minute rows for GET /api/v1/energy/minutes (oldest first)."""
+        wall = time.time() if wall is None else wall
+        count = max(1, min(int(count), ENERGY_MINUTES_MAX))
+        out = []
+        if self.db is not None:
+            with self._lock:
+                rows = self.db.execute(
+                    "SELECT * FROM energy_minute WHERE ts >= ? ORDER BY ts",
+                    (int(wall // 60) * 60 - (count - 1) * 60,)).fetchall()
+            for r in rows:
+                n = max(r["n"], 1)
+                out.append({
+                    "ts": r["ts"],
+                    "v": round(r["v_sum"] / n, 2), "v_min": r["v_min"], "v_max": r["v_max"],
+                    "in_w": round(r["in_w_sum"] / n, 1), "in_w_min": round(r["in_w_min"], 1),
+                    "in_w_max": round(r["in_w_max"], 1),
+                    "out_w": round(r["out_w_sum"] / n, 1), "out_w_min": round(r["out_w_min"], 1),
+                    "out_w_max": round(r["out_w_max"], 1),
+                    "load_w": round(r["load_w_sum"] / n, 1), "load_w_max": r["load_w_max"],
+                    "pv_w": round(r["pv_w_sum"] / n, 1), "pv_w_max": r["pv_w_max"],
+                    "load_pct": round(r["pct_sum"] / n, 1),
+                    "chg_a": round(r["chg_a_sum"] / n, 2), "dis_a": round(r["dis_a_sum"] / n, 2),
+                    "wh_in": round(r["wh_in"], 3), "wh_out": round(r["wh_out"], 3),
+                    "wh_load": round(r["wh_load"], 3), "wh_pv": round(r["wh_pv"], 3),
+                })
+        return {"ok": True, "minutes": count, "rows": out}
+
+    def seed_history(self, hist: deque, ext: deque, wall: float, mono: float, hours: float = 24.0) -> int:
+        """Refill the in-RAM history from stored minutes after a restart.
+
+        Each stored minute becomes ENERGY_SEED_PER_MINUTE evenly spaced samples
+        so the 2 s-per-point density the graphs assume is kept. Returns points added.
+        """
+        if self.db is None or hist or ext:
+            return 0
+        start = int(wall - hours * 3600) // 60 * 60
+        added = 0
+        with self._lock:
+            rows = self.db.execute(
+                "SELECT ts, n, v_sum, load_w_sum, pv_w_sum, pct_sum, chg_a_sum, dis_a_sum"
+                " FROM energy_minute WHERE ts >= ? AND ts < ? ORDER BY ts",
+                (start, int(wall // 60) * 60)).fetchall()
+        step = 60.0 / ENERGY_SEED_PER_MINUTE
+        for r in rows:
+            n = max(r["n"], 1)
+            pct = r["pct_sum"] / n
+            chg = r["chg_a_sum"] / n
+            dis = r["dis_a_sum"] / n
+            v = r["v_sum"] / n
+            load_w = r["load_w_sum"] / n
+            pv = r["pv_w_sum"] / n
+            for k in range(ENERGY_SEED_PER_MINUTE):
+                stamp = mono - (wall - (r["ts"] + step * (k + 0.5)))
+                hist.append((stamp, pct, chg, dis))
+                ext.append((stamp, v, load_w, pv))
+                added += 1
+        return added
+
+
+energy = None   # EnergyMeter, created in main(); None keeps the script working without it
+history_ext: deque = deque(maxlen=HISTORY_KEEP)   # (stamp, battery V, load W, PV W), same stamps as `history`
+
+
+def remember(history, regs, activity: Activity, ext: deque = None) -> None:
     now = time.monotonic()
     activity.note(now, regs[7], regs[8])
     history.append((now, regs[13], regs[7], regs[8]))
     cutoff = now - AGE_MAX - 60
     while history and history[0][0] < cutoff:
         history.popleft()
+    if ext is not None:
+        ext.append((now, regs[5] / 10.0, float(regs[11]), float(regs[4])))
+        while ext and ext[0][0] < cutoff:
+            ext.popleft()
 
 
 def snapshot_now() -> dict:
@@ -1383,6 +1756,7 @@ def snapshot_now() -> dict:
         },
         **feed_api,
         **link_api,
+        "energy": energy.summary() if energy is not None else None,
         "history": downsample_history(),
     }
 
@@ -1409,8 +1783,11 @@ def downsample_history(points: int = 360) -> list[dict]:
     with history_lock:
         now = time.monotonic()
         items = list(history)
+        ext_items = list(history_ext)
     if not items:
         return []
+    # history_ext is appended alongside history; align the two from the newest end.
+    ext_off = len(items) - len(ext_items)
     buckets = points
     out = []
     for i in range(buckets):
@@ -1419,6 +1796,7 @@ def downsample_history(points: int = 360) -> list[dict]:
         if end <= start:
             continue
         part = items[start:end]
+        ext_part = ext_items[max(start - ext_off, 0):max(end - ext_off, 0)]
         n = len(part)
         stamp = part[-1][0]
         pct = sum(p for _, p, _, _ in part) / n
@@ -1429,15 +1807,19 @@ def downsample_history(points: int = 360) -> list[dict]:
             state = "charging"
         elif discharge > charge and discharge > 0:
             state = "discharging"
-        out.append(
-            {
-                "age_s": round(now - stamp, 1),
-                "pct": round(pct, 1),
-                "charge_a": round(charge, 1),
-                "discharge_a": round(discharge, 1),
-                "state": state,
-            }
-        )
+        point = {
+            "age_s": round(now - stamp, 1),
+            "pct": round(pct, 1),
+            "charge_a": round(charge, 1),
+            "discharge_a": round(discharge, 1),
+            "state": state,
+        }
+        if ext_part:
+            m = len(ext_part)
+            point["batt_v"] = round(sum(e[1] for e in ext_part) / m, 1)
+            point["load_w"] = round(sum(e[2] for e in ext_part) / m)
+            point["pv_w"] = round(sum(e[3] for e in ext_part) / m)
+        out.append(point)
     return out
 
 
@@ -1933,6 +2315,20 @@ def handle_events_request(method, path, query, body):
         return 422, {"ok": False, "message": str(exc)}
 
 
+def handle_energy_request(path: str, query: str):
+    """Read-only energy endpoints. Returns (code, payload)."""
+    if energy is None:
+        return 503, {"ok": False, "message": "energy metering is not running"}
+    if path == "/api/v1/energy/minutes":
+        q = parse_qs(query)
+        try:
+            count = int((q.get("minutes") or ["180"])[0])
+        except ValueError:
+            return 400, {"ok": False, "message": "minutes must be a whole number"}
+        return 200, energy.minutes(count)
+    return 200, energy.api()
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = "PowHVM6/1.0"
 
@@ -1970,6 +2366,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
             self._json(code, payload)
+        elif path == "/api/v1/energy" or path == "/api/v1/energy/minutes":
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            try:
+                code, payload = handle_energy_request(path, query)
+            except Exception as exc:
+                code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+            self._json(code, payload)
         elif path == "/api/v1/logs":
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
             try:
@@ -1993,6 +2396,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/events/<id>/history?limit=N",
                         "POST /api/v1/events/<id>/update|pause|resume|reset|delete",
                         "GET /api/v1/logs?name=chargectl|writes&lines=N",
+                        "GET /api/v1/energy",
+                        "GET /api/v1/energy/minutes?minutes=N",
                         "POST /api/v1/tallies/reset",
                     ],
                 },
@@ -2153,6 +2558,25 @@ def main() -> None:
         events_engine = EventEngine()
     except Exception as exc:
         print(f"  event trackers disabled: {type(exc).__name__}: {exc}", flush=True)
+    global energy
+    try:
+        energy = EnergyMeter()
+        with history_lock:
+            seeded = energy.seed_history(history, history_ext, time.time(), time.monotonic())
+        if seeded:
+            print(f"  history restored from {seeded // ENERGY_SEED_PER_MINUTE} stored minutes", flush=True)
+
+        def _flush_and_exit(signum, _frame):
+            try:
+                energy.flush_partial()
+            finally:
+                raise SystemExit(0)
+
+        for _sig in (signal.SIGTERM, signal.SIGHUP):
+            signal.signal(_sig, _flush_and_exit)
+    except Exception as exc:
+        energy = None
+        print(f"  energy metering disabled: {type(exc).__name__}: {exc}", flush=True)
     start_api()
     threading.Thread(target=discovery_thread, daemon=True).start()
     print("\033[2J\033[H\033[36;1mPOW-HVM6\033[0m\n\n  opening serial...", flush=True)
@@ -2183,7 +2607,13 @@ def main() -> None:
                     last_blocks[0] = regs
                 lat1 = rtt
                 err1 = ""
-                remember(history, regs, activity)
+                remember(history, regs, activity, history_ext)
+                if energy is not None:
+                    try:
+                        energy.note(time.monotonic(), time.time(), regs[5] / 10.0, float(regs[7]),
+                                    float(regs[8]), float(regs[11]), float(regs[4]), float(regs[13]))
+                    except Exception:
+                        pass  # metering must never stop the poll loop
                 with api_lock:
                     feed.note(regs)
                 if events_engine is not None:
@@ -2234,6 +2664,11 @@ def main() -> None:
             if not err1:
                 api_state["last_ok"] = time.time()
         now_mono = time.monotonic()
+        if energy is not None:
+            try:
+                energy.tick(time.time())
+            except Exception:
+                pass
         if now_mono - last_tally_save >= 60:
             activity.save()
             last_tally_save = now_mono

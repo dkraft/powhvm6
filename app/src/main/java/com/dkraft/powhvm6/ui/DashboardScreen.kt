@@ -87,6 +87,11 @@ fun DashboardScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         if (vm.isFieldVisible(feed.id)) groups.getOrPut(feed.group) { mutableListOf() }.add(0, feed)
     }
 
+    // Energy tiles (W in/out now, Wh today) sit right after Battery. No tiles on an older Pi script.
+    for (f in com.dkraft.powhvm6.energyFields(snap.energy)) {
+        if (vm.isFieldVisible(f.id)) groups.getOrPut(f.group) { mutableListOf() }.add(f)
+    }
+
     val editable = vm.editableFieldIds()
 
     val link = linkFields(vm.appLink, snap.piLink).filter { vm.isFieldVisible(it.id) }
@@ -149,6 +154,10 @@ fun orderGroups(groups: Map<String, List<Field>>): List<Pair<String, List<Field>
     if ("status" in names && "battery" in names) {
         names.remove("status")
         names.add(names.indexOf("battery"), "status")
+    }
+    if ("energy" in names && "battery" in names) {
+        names.remove("energy")
+        names.add(names.indexOf("battery") + 1, "energy")
     }
     return names.map { it to groups.getValue(it) }
 }
@@ -361,7 +370,11 @@ private fun perBatteryVolts(field: Field): Double? {
 }
 
 @Composable
-fun HistoryCard(history: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.Dp = 220.dp) {
+fun HistoryCard(
+    history: List<HistoryPoint>,
+    graphHeight: androidx.compose.ui.unit.Dp = 220.dp,
+    fetchedMs: Long = System.currentTimeMillis()
+) {
     Card(modifier = Modifier.fillMaxWidth()) {
         Column(modifier = Modifier.padding(12.dp)) {
             Text(
@@ -370,7 +383,7 @@ fun HistoryCard(history: List<HistoryPoint>, graphHeight: androidx.compose.ui.un
                 color = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.height(8.dp))
-            LoadGraph(history, graphHeight)
+            LoadGraph(history, graphHeight, fetchedMs)
             Spacer(Modifier.height(8.dp))
             StateLegend()
         }
@@ -487,7 +500,12 @@ private fun tickLabel(v: Double, step: Double): String {
 
 @OptIn(androidx.compose.ui.text.ExperimentalTextApi::class)
 @Composable
-fun LoadGraph(points: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.Dp = 220.dp) {
+fun LoadGraph(
+    points: List<HistoryPoint>,
+    graphHeight: androidx.compose.ui.unit.Dp = 220.dp,
+    /** When [points] were fetched (epoch ms); each point's ageS counts back from here. */
+    fetchedMs: Long = System.currentTimeMillis()
+) {
     // Recomputed whenever a new history list arrives (each poll).
     val scale = androidx.compose.runtime.remember(points) { autoScale(points.map { it.pct }, floor = 0.0, ceil = 100.0) }
     val measurer = androidx.compose.ui.text.rememberTextMeasurer()
@@ -498,6 +516,20 @@ fun LoadGraph(points: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.
         color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
     )
     val trackH = 36.dp
+    // Gutter widths are measured here (not in the Canvas) so touch coordinates match the drawing.
+    val labels = androidx.compose.runtime.remember(scale, labelStyle) {
+        scale.ticks.map { it to measurer.measure(tickLabel(it, scale.step), labelStyle) }
+    }
+    val gutter = (labels.maxOfOrNull { it.second.size.width } ?: 0) + 6f
+    val trackLabels = androidx.compose.runtime.remember(trackStyle) {
+        listOf("Dis", "Idle", "Chg").map { measurer.measure(it, trackStyle) }
+    }
+    val trackGutter = (trackLabels.maxOfOrNull { it.size.width } ?: 0) + 6f
+    val cursor = rememberChartCursor()
+    val timeAt: (Int) -> Long = { i -> fetchedMs - (points[i].ageS * 1000.0).toLong() }
+    val cs = MaterialTheme.colorScheme
+    val flagStyle = MaterialTheme.typography.labelSmall.copy(color = cs.onSurface)
+    val lineColor = cs.onSurface.copy(alpha = 0.55f)
     Column(modifier = Modifier.fillMaxWidth()) {
     Box(
         modifier = Modifier
@@ -505,9 +537,12 @@ fun LoadGraph(points: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.
             .height(graphHeight)
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
     ) {
-        Canvas(modifier = Modifier.fillMaxSize().padding(8.dp)) {
-            val labels = scale.ticks.map { it to measurer.measure(tickLabel(it, scale.step), labelStyle) }
-            val gutter = (labels.maxOfOrNull { it.second.size.width } ?: 0) + 6f
+        Canvas(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(8.dp)
+                .chartCursorInput(cursor, gutter, points.size, timeAt)
+        ) {
             val left = gutter
             val w = size.width - left
             val h = size.height
@@ -528,6 +563,39 @@ fun LoadGraph(points: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.
                 if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
             }
             drawPath(path, color = Color(0xFF4FC3F7), style = Stroke(width = 4f, cap = StrokeCap.Round))
+            val ct = cursor.timeMs
+            val ci = if (ct == null) null else nearestIndex(ct, n, timeAt)
+            if (ci == null) {
+                cursor.lastX = Float.NaN
+            } else {
+                val p = points[ci]
+                val cx = plotX(ci, n, left, w)
+                cursor.lastX = cx
+                val rows = mutableListOf(CursorRow("Load", String.format(java.util.Locale.US, "%.1f %%", p.pct), Color(0xFF4FC3F7)))
+                p.battV?.let { rows += CursorRow("Pack", String.format(java.util.Locale.US, "%.1f V", it)) }
+                p.chargeA?.let { a ->
+                    val wText = p.battV?.let { v -> " (${Math.round(v * a)} W)" } ?: ""
+                    rows += CursorRow("Charge", String.format(java.util.Locale.US, "%.1f A", a) + wText, STATE_CHARGE)
+                }
+                p.dischargeA?.let { a ->
+                    val wText = p.battV?.let { v -> " (${Math.round(v * a)} W)" } ?: ""
+                    rows += CursorRow("Discharge", String.format(java.util.Locale.US, "%.1f A", a) + wText, STATE_DISCHARGE)
+                }
+                p.loadW?.let { rows += CursorRow("Load", "${Math.round(it)} W") }
+                p.pvW?.let { rows += CursorRow("Solar", "${Math.round(it)} W") }
+                rows += CursorRow("State", p.state.replaceFirstChar { it.uppercase() }, stateColor(p.state))
+                drawChartCursor(
+                    measurer = measurer,
+                    x = cx,
+                    plotLeft = left,
+                    text = cursorFlagText(cursorTimeLabel(timeAt(ci), System.currentTimeMillis()), rows, cs.onSurface.copy(alpha = 0.75f)),
+                    style = flagStyle,
+                    lineColor = lineColor,
+                    flagBg = cs.surface.copy(alpha = 0.94f),
+                    flagBorder = cs.outline,
+                    dots = listOf(yOf(p.pct) to Color(0xFF4FC3F7))
+                )
+            }
         }
         Row(modifier = Modifier.align(Alignment.BottomEnd).padding(4.dp)) {
             Text("now", style = MaterialTheme.typography.labelSmall)
@@ -541,16 +609,14 @@ fun LoadGraph(points: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.
             .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.3f), RoundedCornerShape(8.dp))
     ) {
         Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 8.dp, vertical = 6.dp)) {
-            val labels = listOf("Dis", "Idle", "Chg").map { measurer.measure(it, trackStyle) }
-            val gutter = (labels.maxOfOrNull { it.size.width } ?: 0) + 6f
-            val left = gutter
+            val left = trackGutter
             val w = size.width - left
             val h = size.height
             fun yLevel(level: Int): Float = h - (level / 2f) * h
             for (i in 0..2) {
                 val y = yLevel(i)
                 drawLine(Color.Gray.copy(alpha = 0.2f), Offset(left, y), Offset(size.width, y), strokeWidth = 1f)
-                val layout = labels[i]
+                val layout = trackLabels[i]
                 val ty = (y - layout.size.height / 2f).coerceIn(0f, h - layout.size.height)
                 drawText(layout, topLeft = Offset(0f, ty))
             }
@@ -580,6 +646,10 @@ fun LoadGraph(points: List<HistoryPoint>, graphHeight: androidx.compose.ui.unit.
             }
             // Keep a faint outline of the whole path for continuity.
             drawPath(path, color = Color.Transparent)
+            // Same moment as the hairline on the load chart.
+            val ct = cursor.timeMs
+            val ci = if (ct == null) null else nearestIndex(ct, n, timeAt)
+            if (ci != null) drawCursorLine(plotX(ci, n, left, w), lineColor)
         }
     }
     }

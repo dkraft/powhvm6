@@ -58,7 +58,23 @@ data class HistoryPoint(
     val pct: Double,
     val state: String,
     val chargeA: Double? = null,
-    val dischargeA: Double? = null
+    val dischargeA: Double? = null,
+    /** Pack volts, load W and PV W for the same bucket (Pi script v1.16+); null on older scripts. */
+    val battV: Double? = null,
+    val loadW: Double? = null,
+    val pvW: Double? = null
+)
+
+/** Battery and solar energy summary from /api/v1/now (Pi script v1.16+). Watts are the latest reading, Wh since local midnight. */
+data class EnergyInfo(
+    val battInW: Double?,
+    val battOutW: Double?,
+    val loadW: Double?,
+    val pvW: Double?,
+    val whInToday: Double?,
+    val whOutToday: Double?,
+    val loadWhToday: Double?,
+    val pvWhToday: Double?
 )
 
 data class Snapshot(
@@ -71,7 +87,11 @@ data class Snapshot(
     /** Null when the Pi script predates the feed fields. */
     val feed: FeedInfo? = null,
     /** Null when the Pi script predates the link stats. */
-    val piLink: PiLink? = null
+    val piLink: PiLink? = null,
+    /** Null when the Pi script predates energy metering. */
+    val energy: EnergyInfo? = null,
+    /** When this snapshot was received (epoch ms); history ageS is relative to it. */
+    val fetchedMs: Long = System.currentTimeMillis()
 )
 
 object Api {
@@ -98,7 +118,10 @@ object Api {
                 pct = p.getDouble("pct"),
                 state = p.optString("state", "idle"),
                 chargeA = if (!p.has("charge_a") || p.isNull("charge_a")) null else p.optDouble("charge_a"),
-                dischargeA = if (!p.has("discharge_a") || p.isNull("discharge_a")) null else p.optDouble("discharge_a")
+                dischargeA = if (!p.has("discharge_a") || p.isNull("discharge_a")) null else p.optDouble("discharge_a"),
+                battV = optD(p, "batt_v"),
+                loadW = optD(p, "load_w"),
+                pvW = optD(p, "pv_w")
             )
         }
         return Snapshot(
@@ -109,7 +132,8 @@ object Api {
             fields = fields,
             history = hist,
             feed = parseFeed(o),
-            piLink = parsePiLink(o)
+            piLink = parsePiLink(o),
+            energy = parseEnergy(o)
         )
     }
 
@@ -133,6 +157,20 @@ object Api {
 
     private fun optD(o: JSONObject, k: String): Double? =
         if (!o.has(k) || o.isNull(k)) null else o.optDouble(k).takeIf { !it.isNaN() }
+
+    private fun parseEnergy(o: JSONObject): EnergyInfo? {
+        val e = o.optJSONObject("energy") ?: return null
+        return EnergyInfo(
+            battInW = optD(e, "batt_in_w"),
+            battOutW = optD(e, "batt_out_w"),
+            loadW = optD(e, "load_w"),
+            pvW = optD(e, "pv_w"),
+            whInToday = optD(e, "wh_in_today"),
+            whOutToday = optD(e, "wh_out_today"),
+            loadWhToday = optD(e, "load_wh_today"),
+            pvWhToday = optD(e, "pv_wh_today")
+        )
+    }
 
     private fun parsePiLink(o: JSONObject): PiLink? {
         if (!o.has("frames_ok")) return null
@@ -386,6 +424,31 @@ fun feedField(feed: FeedInfo?, nowMs: Long = System.currentTimeMillis()): Field?
                 else -> null
             })
     }
+}
+
+/** Watts for a tile: whole watts, "—" when unknown. */
+fun fmtWatts(w: Double?): String = if (w == null) "—" else "${Math.round(w)} W"
+
+/** Watt-hours for a tile: Wh under 1000, then kWh with two decimals. */
+fun fmtWh(wh: Double?): String = when {
+    wh == null -> "—"
+    Math.abs(wh) < 1000.0 -> "${Math.round(wh)} Wh"
+    else -> String.format(java.util.Locale.US, "%.2f kWh", wh / 1000.0)
+}
+
+/** Dashboard "Energy" group: battery W in/out now and Wh in/out today. Empty if the Pi doesn't report energy. */
+fun energyFields(e: EnergyInfo?): List<Field> {
+    e ?: return emptyList()
+    return listOf(
+        Field("energy_in_w", "Battery in", "energy", fmtWatts(e.battInW), e.battInW,
+            tone = if ((e.battInW ?: 0.0) > 0.5) 1 else 0,
+            sub = e.pvW?.let { "Solar ${Math.round(it)} W" }),
+        Field("energy_out_w", "Battery out", "energy", fmtWatts(e.battOutW), e.battOutW,
+            tone = if ((e.battOutW ?: 0.0) > 0.5) 3 else 0,
+            sub = e.loadW?.let { "Load ${Math.round(it)} W" }),
+        Field("energy_in_wh", "Charged today", "energy", fmtWh(e.whInToday), e.whInToday),
+        Field("energy_out_wh", "Discharged today", "energy", fmtWh(e.whOutToday), e.whOutToday)
+    )
 }
 
 private fun ms(v: Double?): String = if (v == null) "—" else String.format(java.util.Locale.US, "%.0f ms", v)

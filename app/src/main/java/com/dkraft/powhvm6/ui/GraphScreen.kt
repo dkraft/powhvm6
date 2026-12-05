@@ -67,7 +67,7 @@ fun GraphScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        item { HistoryCard(snap.history, graphHeight = 280.dp) }
+        item { HistoryCard(snap.history, graphHeight = 280.dp, fetchedMs = snap.fetchedMs) }
         item {
             val oldest = snap.history.firstOrNull()?.ageS
             val span = if (oldest == null) ""
@@ -75,7 +75,7 @@ fun GraphScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
             else if (oldest >= 60) "About ${"%.0f".format(oldest / 60)} min of samples, newest on the right."
             else "Newest samples on the right."
             Text(
-                span,
+                (span + " Touch or drag the chart for values; tap the line to clear.").trim(),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
             )
