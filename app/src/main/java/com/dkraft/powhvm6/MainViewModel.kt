@@ -348,6 +348,56 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Battery calibration (the Pi runs it; the app only starts/cancels and shows status) ----
+
+    var calStatus by mutableStateOf<CalStatus?>(null)
+        private set
+    var calError by mutableStateOf<String?>(null)
+        private set
+    var calBusy by mutableStateOf(false)
+        private set
+    var calMessage by mutableStateOf<String?>(null)
+        private set
+
+    suspend fun refreshCalibration() {
+        if (currentHost().isEmpty()) return
+        try {
+            calStatus = onRoute { CalibrationApi.status(it) }
+            calError = null
+        } catch (e: Exception) {
+            calError = msg(e)
+        }
+    }
+
+    /** Only called from the confirm dialog; [token] is the one that dialog showed. */
+    fun startCalibration(token: String) {
+        viewModelScope.launch {
+            calBusy = true
+            calMessage = null
+            try {
+                calMessage = onRoute { CalibrationApi.start(it, token) }
+            } catch (e: Exception) {
+                calMessage = msg(e)
+            }
+            refreshCalibration()
+            calBusy = false
+        }
+    }
+
+    fun cancelCalibration() {
+        viewModelScope.launch {
+            calBusy = true
+            calMessage = null
+            try {
+                calMessage = onRoute { CalibrationApi.cancel(it) }
+            } catch (e: Exception) {
+                calMessage = msg(e)
+            }
+            refreshCalibration()
+            calBusy = false
+        }
+    }
+
     // ---- Battery cycles (graph 2 = last calibration, graph 3 = last consumption cycle) ----
 
     var consumptionCycle by mutableStateOf<CycleLast?>(null)

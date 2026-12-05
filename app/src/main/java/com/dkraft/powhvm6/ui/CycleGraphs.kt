@@ -234,6 +234,18 @@ private fun CycleBody(c: CycleSummary, pts: List<CyclePoint>, isCalibration: Boo
             "Rested: top " + f2(c.restTopV, " V") + " · bottom " + f2(c.restBottomV, " V"),
             style = MaterialTheme.typography.bodySmall
         )
+    if (isCalibration && c.capacityAh != null)
+        Text(
+            "Measured capacity " + f1(c.capacityAh, " Ah") + (c.capacityWh?.let { " · " + wh(it) } ?: ""),
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold
+        )
+    if (isCalibration && c.status != null && c.status != "done" && !c.active)
+        Text(
+            "Run stopped early" + (c.endReason?.let { ": $it" } ?: ""),
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.error
+        )
     if (isCalibration && c.phases.isNotEmpty())
         Text(
             c.phases.joinToString(" → ") { it.name.replace('_', ' ') },

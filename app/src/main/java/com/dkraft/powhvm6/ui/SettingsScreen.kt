@@ -127,6 +127,10 @@ fun SettingsScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
             }
         }
 
+        if (vm.settings.host.isNotEmpty()) {
+            item { CalibrationCard(vm) }
+        }
+
         item {
             Card(modifier = Modifier.fillMaxWidth()) {
                 Column(modifier = Modifier.padding(16.dp)) {
@@ -283,6 +287,7 @@ fun FieldToggles(vm: MainViewModel) {
     val groups = linkedMapOf<String, MutableList<com.dkraft.powhvm6.Field>>()
     for (f in fields) groups.getOrPut(f.group) { mutableListOf() }.add(f)
     com.dkraft.powhvm6.feedField(snap?.feed)?.let { groups.getOrPut(it.group) { mutableListOf() }.add(0, it) }
+    com.dkraft.powhvm6.socField(snap?.socCounted)?.let { groups.getOrPut(it.group) { mutableListOf() }.add(it) }
     for (f in com.dkraft.powhvm6.energyFields(snap?.energy)) groups.getOrPut(f.group) { mutableListOf() }.add(f)
     for (f in com.dkraft.powhvm6.linkFields(vm.appLink, snap?.piLink)) groups.getOrPut(f.group) { mutableListOf() }.add(f)
 

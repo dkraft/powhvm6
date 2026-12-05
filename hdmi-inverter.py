@@ -23,7 +23,15 @@ integrated to watt-hours and stored as one-minute rows in ~/powhvm6-energy.db
 Battery cycles: battery-only use (grid loss, SBU output, or discharge current)
 is detected into "consumption" cycles with a one-minute series in
 ~/powhvm6-cycles.db (GET /api/v1/cycles, GET /api/v1/cycles/last?type=...).
-The "calibration" type exists but stays empty until a later release.
+Calibration cycles are written by a battery calibration run (v1.18).
+
+Battery calibration (v1.18): the only code here that writes inverter settings
+on its own, and only after David starts a run in the app and confirms the
+dialog listing every write (POST /api/v1/calibration/start with a confirm
+token). It pauses chargectl, charges to 57.0 V, rests, discharges to 48.0 V,
+rests, recharges, then restores every setting and restarts chargectl. Any
+abort or script restart mid-run restores the settings. Deploying never starts
+a run. A coulomb-counted SoC (remaining Ah / capacity) is in /api/v1/now.
 """
 import collections
 import datetime
@@ -1730,8 +1738,26 @@ CYCLE_SERIES_MAX = 2000
 CYCLE_SUM_COLS = ("wh_in", "wh_out", "ah_in", "ah_out", "wh_load", "wh_pv")
 
 
+class _CycleAcc:
+    """Running totals, the open minute bucket and the previous sample of one cycle being recorded."""
+
+    def __init__(self):
+        self.cyc = None
+        self.bucket = None
+        self.prev = None
+        self.phase = None
+
+
 class CycleTracker:
-    """Detects battery-only use and stores cycles plus their minute series."""
+    """Detects battery-only use and stores cycles plus their minute series.
+
+    Also records calibration runs (cal_begin / cal_sample / cal_update / cal_end), which the
+    Calibrator drives; consumption detection is suppressed while one runs."""
+
+    # The consumption cycle's accumulator, exposed under the v1.17 attribute names.
+    cyc = property(lambda self: self.cons.cyc, lambda self, v: setattr(self.cons, "cyc", v))
+    bucket = property(lambda self: self.cons.bucket, lambda self, v: setattr(self.cons, "bucket", v))
+    prev = property(lambda self: self.cons.prev, lambda self, v: setattr(self.cons, "prev", v))
 
     def __init__(self, path=None):
         self.path = path or CYCLES_DB
@@ -1741,11 +1767,11 @@ class CycleTracker:
         self.cand = None            # samples while a start is being confirmed
         self.cand_t0 = None
         self.cand_trigger = None
-        self.cyc = None             # open consumption cycle (dict)
-        self.bucket = None          # open one-minute bucket of the open cycle
+        self.cons = _CycleAcc()     # open consumption cycle
+        self.cal = _CycleAcc()      # open calibration run
+        self.suppress = False       # True while a calibration runs: no consumption cycles
         self.end_t0 = None          # (mono, wall, reason) when an end condition began
         self.last_mono = None
-        self.prev = None            # previous sample, for the trapezoid
         self._last_prune = 0.0
         try:
             self._open()
@@ -1788,10 +1814,16 @@ class CycleTracker:
                 PRIMARY KEY (cycle_id, ts)
             );
         """)
+        cols = {r[1] for r in db.execute("PRAGMA table_info(cycle)").fetchall()}
+        for col in ("capacity_ah", "capacity_wh"):
+            if col not in cols:
+                db.execute(f"ALTER TABLE cycle ADD COLUMN {col} REAL")
         self.db = db
 
     def _recover(self) -> None:
-        """A consumption cycle left open by a restart is closed at its last checkpoint."""
+        """A cycle left open by a restart is closed at its last checkpoint."""
+        self.db.execute("UPDATE cycle SET end_ts=last_ts, end_reason='restart', status='aborted' "
+                        "WHERE type='calibration' AND end_ts IS NULL")
         rows = self.db.execute("SELECT id, start_ts, last_ts FROM cycle WHERE type='consumption' AND end_ts IS NULL").fetchall()
         for r in rows:
             if r["last_ts"] - r["start_ts"] < CYCLE_MIN_S:
@@ -1834,6 +1866,11 @@ class CycleTracker:
             if self.last_mono is not None and mono - self.last_mono > CYCLE_GAP_S:
                 self._gap_close_locked()
             self.last_mono = mono
+            if self.suppress:
+                self.cand = None
+                if self.cyc is not None:
+                    self._end_locked(wall, "calibration")
+                return
             use, trigger = self._condition(grid_up, out_mode, chg_a, dis_a)
             if self.cyc is None:
                 if not use:
@@ -1895,24 +1932,25 @@ class CycleTracker:
         self.bucket = None
         self.prev = None
 
-    def _feed_locked(self, s) -> None:
+    def _feed_locked(self, s, acc=None) -> None:
+        acc = acc or self.cons
         mono, wall, volts, chg_a, dis_a, load_w, pv_w, pct, soc = s
-        c = self.cyc
+        c = acc.cyc
         in_w, out_w = volts * chg_a, volts * dis_a
         minute = int(wall // 60) * 60
-        if self.bucket is not None and self.bucket["ts"] != minute:
-            self._flush_locked()
-            self.bucket = None
-        if self.bucket is None:
-            self.bucket = {"ts": minute, "n": 0, "v_sum": 0.0, "v_min": volts, "v_max": volts,
+        if acc.bucket is not None and acc.bucket["ts"] != minute:
+            self._flush_locked(acc)
+            acc.bucket = None
+        if acc.bucket is None:
+            acc.bucket = {"ts": minute, "n": 0, "v_sum": 0.0, "v_min": volts, "v_max": volts,
                            "in_sum": 0.0, "out_sum": 0.0, "load_sum": 0.0, "pv_sum": 0.0,
                            "pct_sum": 0.0, "soc_sum": 0.0, "wh_in": 0.0, "wh_out": 0.0,
                            "ah_in": 0.0, "ah_out": 0.0}
-        b = self.bucket
-        if self.prev is not None:
-            dt = mono - self.prev[0]
+        b = acc.bucket
+        if acc.prev is not None:
+            dt = mono - acc.prev[0]
             if 0 < dt <= CYCLE_MAX_GAP_S:
-                p = self.prev
+                p = acc.prev
                 dwh_in = (p[2] * p[3] + in_w) / 2.0 * dt / 3600.0
                 dwh_out = (p[2] * p[4] + out_w) / 2.0 * dt / 3600.0
                 dah_in = (p[3] + chg_a) / 2.0 * dt / 3600.0
@@ -1926,7 +1964,7 @@ class CycleTracker:
                     tgt["ah_out"] += dah_out
                 c["wh_load"] += dwh_load
                 c["wh_pv"] += dwh_pv
-        self.prev = s
+        acc.prev = s
         b["n"] += 1
         b["v_sum"] += volts
         b["v_min"] = min(b["v_min"], volts)
@@ -1944,9 +1982,10 @@ class CycleTracker:
         c["peak_out_w"] = max(c["peak_out_w"], out_w)
         c["peak_in_w"] = max(c["peak_in_w"], in_w)
 
-    def _flush_locked(self) -> None:
+    def _flush_locked(self, acc=None) -> None:
         """Write the open minute and checkpoint the cycle row (idempotent: safe to call mid-minute)."""
-        c, b = self.cyc, self.bucket
+        acc = acc or self.cons
+        c, b = acc.cyc, acc.bucket
         if c is None or self.db is None:
             return
         try:
@@ -1954,8 +1993,8 @@ class CycleTracker:
                 n = b["n"]
                 self.db.execute(
                     "INSERT OR REPLACE INTO cycle_minute (cycle_id,ts,phase,n,v,v_min,v_max,in_w,out_w,load_w,pv_w,pct,soc,wh_in,wh_out,ah_in,ah_out) "
-                    "VALUES (?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (c["id"], b["ts"], n, b["v_sum"] / n, b["v_min"], b["v_max"], b["in_sum"] / n, b["out_sum"] / n,
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (c["id"], b["ts"], acc.phase, n, b["v_sum"] / n, b["v_min"], b["v_max"], b["in_sum"] / n, b["out_sum"] / n,
                      b["load_sum"] / n, b["pv_sum"] / n, b["pct_sum"] / n, b["soc_sum"] / n,
                      b["wh_in"], b["wh_out"], b["ah_in"], b["ah_out"]))
             self.db.execute(
@@ -1986,7 +2025,70 @@ class CycleTracker:
     def flush_partial(self) -> None:
         """On shutdown: checkpoint the open cycle (it is closed as 'restart' on the next start)."""
         with self._lock:
-            self._flush_locked()
+            self._flush_locked(self.cons)
+            self._flush_locked(self.cal)
+
+    # -- calibration runs (driven by Calibrator) --------------------------
+    def cal_begin(self, wall, volts):
+        """Open a calibration cycle row; returns its id (None without storage)."""
+        if self.db is None:
+            return None
+        with self._lock:
+            cur = self.db.execute(
+                "INSERT INTO cycle (type,start_ts,last_ts,trigger,status,v_start,v_min,v_max,phases) "
+                "VALUES ('calibration',?,?,'manual','running',?,?,?,'[]')", (wall, wall, volts, volts, volts))
+            self.cal = _CycleAcc()
+            self.cal.cyc = {"id": cur.lastrowid, "type": "calibration", "start_ts": wall, "last_ts": wall,
+                            "trigger": "manual", "v_start": volts, "v_end": volts, "v_min": volts, "v_max": volts,
+                            "peak_out_w": 0.0, "peak_in_w": 0.0, "grid_lost": 0,
+                            **{k: 0.0 for k in CYCLE_SUM_COLS}}
+            return cur.lastrowid
+
+    def cal_sample(self, s, phase) -> None:
+        """One sample (same tuple as note) into the open calibration run, tagged with its phase."""
+        if self.db is None:
+            return
+        with self._lock:
+            if self.cal.cyc is None:
+                return
+            if self.cal.bucket is not None and self.cal.phase != phase:
+                self._flush_locked(self.cal)     # keep the minute row's phase honest at a change
+            self.cal.phase = phase
+            self._feed_locked(s, self.cal)
+
+    def cal_update(self, cid, **cols) -> None:
+        """Update calibration columns: phases (list), rest_top_v, rest_bottom_v, capacity_ah, capacity_wh, note."""
+        if self.db is None or cid is None:
+            return
+        allowed = ("phases", "rest_top_v", "rest_bottom_v", "capacity_ah", "capacity_wh", "note", "status")
+        sets, vals = [], []
+        for k, v in cols.items():
+            if k not in allowed:
+                continue
+            sets.append(f"{k}=?")
+            vals.append(json.dumps(v) if k == "phases" else v)
+        if not sets:
+            return
+        with self._lock:
+            try:
+                self.db.execute(f"UPDATE cycle SET {', '.join(sets)} WHERE id=?", (*vals, cid))
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {exc}"
+
+    def cal_end(self, cid, end_ts, status, reason) -> None:
+        if self.db is None or cid is None:
+            return
+        with self._lock:
+            if self.cal.cyc is not None and self.cal.cyc["id"] == cid:
+                self._flush_locked(self.cal)
+            try:
+                self.db.execute("UPDATE cycle SET end_ts=?, status=?, end_reason=? WHERE id=?",
+                                (end_ts, status, reason, cid))
+                self.prune()
+            except Exception as exc:
+                self.error = f"{type(exc).__name__}: {exc}"
+            if self.cal.cyc is not None and self.cal.cyc["id"] == cid:
+                self.cal = _CycleAcc()
 
     # -- reads ---------------------------------------------------------
     def brief(self) -> dict:
@@ -2032,6 +2134,8 @@ class CycleTracker:
             out["rest_top_v"] = _r(d["rest_top_v"], 3)
             out["rest_bottom_v"] = _r(d["rest_bottom_v"], 3)
             out["note"] = d["note"]
+            out["capacity_ah"] = _r(d.get("capacity_ah"), 2)
+            out["capacity_wh"] = _r(d.get("capacity_wh"), 1)
         return out
 
     def last(self, typ, points=CYCLE_SERIES_DEFAULT) -> dict:
@@ -2048,9 +2152,10 @@ class CycleTracker:
             if row is None:
                 return base
             live = None
-            if self.cyc is not None and self.cyc["id"] == row["id"]:
-                self._flush_locked()
-                live = self.cyc
+            for acc in (self.cons, self.cal):
+                if acc.cyc is not None and acc.cyc["id"] == row["id"]:
+                    self._flush_locked(acc)
+                    live = acc.cyc
                 row = self.db.execute("SELECT * FROM cycle WHERE id=?", (row["id"],)).fetchone()
             mins = self.db.execute("SELECT * FROM cycle_minute WHERE cycle_id=? ORDER BY ts", (row["id"],)).fetchall()
             base["cycle"] = self._summary(row, live)
@@ -2106,6 +2211,787 @@ def _r(v, places):
 
 
 cycles = None
+
+
+# ---------------------------------------------------------------------------
+# Coulomb-counted state of charge.
+#
+# remaining_Ah is integrated from charge minus discharge amps on every good
+# sample and resynced to 100% at "operational full" (pack >= SOC_FULL_V for
+# SOC_FULL_S, the same rule chargectl uses to stop grid charging) or at the top
+# rest of a calibration run. Capacity is nominal (200 Ah) until a calibration
+# measures it. Until the first full resync the percentage is unknown (None).
+# State is saved to ~/powhvm6-soc.json every 10 minutes and on every change of
+# capacity or sync.
+# ---------------------------------------------------------------------------
+SOC_FILE = os.path.expanduser("~/powhvm6-soc.json")
+SOC_NOMINAL_AH = 200.0
+SOC_FULL_V = 53.4
+SOC_FULL_S = 20 * 60
+SOC_SAVE_S = 600
+SOC_MAX_GAP_S = 15.0
+
+
+class SocCounter:
+    def __init__(self, path=None):
+        self.path = path or SOC_FILE
+        self._lock = threading.RLock()
+        self.capacity_ah = SOC_NOMINAL_AH
+        self.capacity_wh = None
+        self.measured = False          # capacity came from a calibration run
+        self.measured_epoch = None
+        self.remaining_ah = None       # None until the first resync to full
+        self.synced_epoch = None
+        self.sync_reason = None
+        self.prev = None
+        self.full_since = None
+        self._saved = 0.0
+        self.load()
+
+    def load(self) -> None:
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return
+        cap = d.get("capacity_ah")
+        if isinstance(cap, (int, float)) and 20.0 <= cap <= 1000.0:
+            self.capacity_ah = float(cap)
+        self.capacity_wh = d.get("capacity_wh")
+        self.measured = bool(d.get("measured"))
+        self.measured_epoch = d.get("measured_epoch")
+        rem = d.get("remaining_ah")
+        self.remaining_ah = None if rem is None else max(0.0, min(float(rem), self.capacity_ah))
+        self.synced_epoch = d.get("synced_epoch")
+        self.sync_reason = d.get("sync_reason")
+
+    def save(self) -> None:
+        d = {"capacity_ah": self.capacity_ah, "capacity_wh": self.capacity_wh, "measured": self.measured,
+             "measured_epoch": self.measured_epoch, "remaining_ah": self.remaining_ah,
+             "synced_epoch": self.synced_epoch, "sync_reason": self.sync_reason, "saved": time.time()}
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(d, f)
+            os.replace(tmp, self.path)
+            self._saved = time.time()
+        except OSError:
+            pass
+
+    def note(self, mono, wall, volts, chg_a, dis_a) -> None:
+        with self._lock:
+            if self.prev is not None and self.remaining_ah is not None:
+                dt = mono - self.prev[0]
+                if 0 < dt <= SOC_MAX_GAP_S:
+                    net = ((self.prev[1] - self.prev[2]) + (chg_a - dis_a)) / 2.0
+                    self.remaining_ah = max(0.0, min(self.capacity_ah, self.remaining_ah + net * dt / 3600.0))
+            self.prev = (mono, chg_a, dis_a)
+            if volts >= SOC_FULL_V and dis_a < 1.0:
+                if self.full_since is None:
+                    self.full_since = mono
+                elif mono - self.full_since >= SOC_FULL_S and (self.remaining_ah is None or self.remaining_ah < self.capacity_ah - 1e-6):
+                    self._sync_locked(wall, "operational full")
+            else:
+                self.full_since = None
+            if wall - self._saved >= SOC_SAVE_S:
+                self.save()
+
+    def _sync_locked(self, wall, reason) -> None:
+        self.remaining_ah = self.capacity_ah
+        self.synced_epoch = wall
+        self.sync_reason = reason
+        self.save()
+
+    def sync_full(self, wall, reason) -> None:
+        with self._lock:
+            self._sync_locked(wall, reason)
+
+    def set_capacity(self, ah, wh, wall) -> None:
+        with self._lock:
+            if not (20.0 <= ah <= 1000.0):
+                return
+            frac = None if self.remaining_ah is None else self.remaining_ah / self.capacity_ah
+            self.capacity_ah = float(ah)
+            self.capacity_wh = wh
+            self.measured = True
+            self.measured_epoch = wall
+            if frac is not None:
+                self.remaining_ah = frac * self.capacity_ah
+            self.save()
+
+    def api(self) -> dict:
+        with self._lock:
+            pct = None if self.remaining_ah is None else round(100.0 * self.remaining_ah / self.capacity_ah, 1)
+            return {"pct": pct,
+                    "remaining_ah": None if self.remaining_ah is None else round(self.remaining_ah, 2),
+                    "capacity_ah": round(self.capacity_ah, 2),
+                    "capacity_wh": None if self.capacity_wh is None else round(self.capacity_wh, 1),
+                    "calibrated": self.measured,
+                    "capacity_source": "measured" if self.measured else "nominal",
+                    "measured_epoch": self.measured_epoch,
+                    "synced": self.remaining_ah is not None,
+                    "synced_epoch": self.synced_epoch,
+                    "sync_reason": self.sync_reason}
+
+
+soc_counter = None
+
+
+# ---------------------------------------------------------------------------
+# Battery calibration run (v1.18). WRITES INVERTER SETTINGS, but only after
+# David starts a run from the app and confirms a dialog that lists every write
+# (POST /api/v1/calibration/start with the confirm token from /status).
+# Deploying or restarting this script never starts a run.
+#
+# Phases: charge (bulk = float = 57.0 V, AC 10 A, Solar + utility) until the
+# current tails to <= 4 A at >= 56.8 V; rest_top (Only solar, bulk/float/AC
+# back to normal) until the pack voltage is stable; discharge (To grid 48 V,
+# output SBU) down to 48.0 V under load; rest_bottom (Utility first, To grid
+# back) until stable; recharge (like charge); then every snapshotted setting is
+# restored and chargectl is restarted.
+#
+# chargectl is paused by stopping its service (it is enabled, so a reboot
+# starts it again) and POST /api/v1/set is refused while a run is active.
+# Any abort, and any script restart that finds a run in progress, restores the
+# snapshot (output first) and restarts chargectl. Every write is checked by
+# read-back, retried once, and logged to powhvm6-writes.log.
+# ---------------------------------------------------------------------------
+CAL_STATE_FILE = os.path.expanduser("~/powhvm6-calibration.json")
+CAL_TOP_V = 57.0
+CAL_AC_A = 10
+CAL_TAIL_A = 4.0
+CAL_TAIL_V = 56.8
+CAL_TAIL_HOLD_S = 120
+CAL_CHARGE_CAP_S = 30 * 3600
+CAL_NOT_CHARGING_S = 15 * 60
+CAL_REST_MIN_S = 30 * 60
+CAL_REST_CAP_S = 3 * 3600
+CAL_REST_WINDOW_MIN = 10
+CAL_REST_DV = 0.010
+CAL_FLOOR_V = 48.0
+CAL_FLOOR_HOLD_S = 20
+CAL_TO_GRID_V = 48               # inverter's own backstop during the discharge
+CAL_ABORT_V = 47.0
+CAL_ABORT_HOLD_S = 6
+CAL_BMS_V = 40.0                 # below this the pack has likely been disconnected
+CAL_OVER_V = 57.3
+CAL_OVER_HOLD_S = 60
+CAL_GRID_LOSS_S = 10
+CAL_LINK_LOSS_S = 120
+CAL_MAX_S = 96 * 3600
+CAL_WRITE_GAP_S = 2.0
+CAL_MAX_WRITES = 40              # per run, not counting restore writes
+CAL_RESTORE_RETRY_S = 60
+CAL_RESTORE_MAX_TRIES = 30
+CAL_TOKEN_TTL_S = 600
+CAL_PHASES = CYCLE_PHASES
+CAL_PHASE_LABELS = {"charge": "Charging to top", "rest_top": "Resting at top", "discharge": "Discharging",
+                    "rest_bottom": "Resting at bottom", "recharge": "Recharging", "restoring": "Restoring settings"}
+CAL_SNAPSHOT_KEYS = ("output_source_priority", "charger_source_priority", "max_ac_charge_current",
+                     "bulk_charge_voltage", "float_charge_voltage", "back_to_grid_voltage")
+# Restore order: stop any battery discharge first; float before bulk so float <= bulk holds.
+CAL_RESTORE_ORDER = ("output_source_priority", "charger_source_priority", "float_charge_voltage",
+                     "bulk_charge_voltage", "max_ac_charge_current", "back_to_grid_voltage")
+
+
+def systemctl_chargectl(action: str) -> bool:
+    """is-active / stop / start the chargectl service. Returns True on success (is-active: running)."""
+    import subprocess
+    cmd = ["systemctl", "is-active", "--quiet", "chargectl"] if action == "is-active" else \
+        ["sudo", "-n", "systemctl", action, "chargectl"]
+    try:
+        return subprocess.run(cmd, timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    except Exception:
+        return False
+
+
+class Calibrator:
+    def __init__(self, state_path=None, read_setting=None, service=None, cycles_store=None, soc=None,
+                 clock=None, sleep=None, monotonic=None):
+        self.state_path = state_path or CAL_STATE_FILE
+        self.read = read_setting or (lambda key: setting_current(SETTINGS_BY_KEY[key]))
+        self.service = service or systemctl_chargectl
+        self.cycles = cycles_store
+        self.soc = soc
+        self.clock = clock or time.time
+        self.sleep = sleep or time.sleep
+        self.mono = monotonic or time.monotonic
+        self._lock = threading.RLock()
+        self.run = None                # the active run (dict, persisted)
+        self.last_run = None           # summary of the previous run
+        self.pending_start = None      # token accepted by the API, picked up by the poll thread
+        self.pending_cancel = False
+        self.latest = None
+        self.last_sample_mono = self.mono()
+        self.last_write_mono = 0.0
+        self.message = None
+        self._token = None
+        self._token_t = 0.0
+        self._t = {}                   # condition timers (mono when a condition began)
+        self._rest = None              # minute averages during a rest
+        self._load()
+
+    # -- persistence -----------------------------------------------------
+    def _load(self) -> None:
+        try:
+            with open(self.state_path) as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return
+        self.last_run = d.get("last_run")
+        run = d.get("run")
+        if run and run.get("phase") not in (None, "idle"):
+            # The script restarted during a run: never resume, put everything back.
+            self.run = run
+            if run["phase"] != "restoring":
+                self._close_phase(run.get("last_wall") or self.clock())
+                run["status"] = "aborted"
+                run["reason"] = "the Pi script restarted during the run"
+                run["phase"] = "restoring"
+            run.setdefault("restore_tries", 0)
+            run["restore_next"] = 0.0
+        elif d.get("chargectl_paused"):
+            self.run = None
+            self._resume_chargectl_only = True
+
+    def _save(self) -> None:
+        d = {"run": self.run, "last_run": self.last_run,
+             "chargectl_paused": bool(self.run and self.run.get("chargectl_paused")), "saved": self.clock()}
+        tmp = self.state_path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(d, f)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.state_path)
+        except OSError as exc:
+            self.message = f"can't save calibration state: {exc}"
+
+    # -- public (API thread) ---------------------------------------------
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self.run is not None
+
+    def token(self) -> str:
+        import secrets
+        with self._lock:
+            now = self.clock()
+            if self._token is None or now - self._token_t > CAL_TOKEN_TTL_S / 2:
+                self._token, self._token_t = secrets.token_hex(8), now
+            return self._token
+
+    def request_start(self, token) -> tuple:
+        """(http code, payload). The poll thread does the actual start."""
+        with self._lock:
+            if self.run is not None:
+                return 409, {"ok": False, "message": "a calibration run is already active"}
+            fresh = self._token is not None and self.clock() - self._token_t <= CAL_TOKEN_TTL_S
+            if not isinstance(token, str) or not fresh or token != self._token:
+                return 403, {"ok": False, "message": "confirm token missing or expired; reopen the dialog"}
+            problems = self.preconditions()
+            if problems:
+                return 409, {"ok": False, "message": "can't start: " + "; ".join(problems), "problems": problems}
+            self.pending_start = token
+            self._token = None           # one use
+            return 202, {"ok": True, "message": "calibration starting"}
+
+    def request_cancel(self) -> tuple:
+        with self._lock:
+            if self.pending_start and self.run is None:
+                self.pending_start = None
+                return 200, {"ok": True, "message": "start cancelled"}
+            if self.run is None:
+                return 409, {"ok": False, "message": "no calibration run is active"}
+            if self.run["phase"] == "restoring":
+                return 200, {"ok": True, "message": "already restoring settings"}
+            self.pending_cancel = True
+            return 202, {"ok": True, "message": "cancelling; settings are being restored"}
+
+    def preconditions(self) -> list:
+        s = self.latest
+        problems = []
+        if s is None or self.mono() - s["mono"] > 15:
+            return ["no recent inverter reading"]
+        if not s["grid"]:
+            problems.append("grid is down")
+        if s["fault"]:
+            problems.append(f"inverter fault {s['fault']}")
+        if not (CAL_FLOOR_V + 0.5 <= s["v"] <= 56.0):
+            problems.append(f"pack at {s['v']:.1f} V (needs {CAL_FLOOR_V + 0.5:.1f}-56.0 V)")
+        if s["out_mode"] != 0:
+            problems.append("output priority must be Utility first")
+        for k in CAL_SNAPSHOT_KEYS:
+            if self.read(k) is None:
+                problems.append(f"{k} not read yet")
+        return problems
+
+    # -- plan (what the confirm dialog lists) ----------------------------
+    def _snap_now(self) -> dict:
+        return {k: self.read(k) for k in CAL_SNAPSHOT_KEYS}
+
+    @staticmethod
+    def _phase_writes(phase, snap) -> list:
+        if phase in ("charge", "recharge"):
+            return [("output_source_priority", 0), ("max_ac_charge_current", CAL_AC_A),
+                    ("bulk_charge_voltage", CAL_TOP_V), ("float_charge_voltage", CAL_TOP_V),
+                    ("charger_source_priority", 1)]
+        if phase == "rest_top":
+            return [("charger_source_priority", 2), ("float_charge_voltage", snap["float_charge_voltage"]),
+                    ("bulk_charge_voltage", snap["bulk_charge_voltage"]),
+                    ("max_ac_charge_current", snap["max_ac_charge_current"])]
+        if phase == "discharge":
+            w = [("charger_source_priority", 2)]
+            if snap["back_to_grid_voltage"] is not None and snap["back_to_grid_voltage"] > CAL_TO_GRID_V:
+                w.append(("back_to_grid_voltage", CAL_TO_GRID_V))
+            w.append(("output_source_priority", 2))
+            return w
+        if phase == "rest_bottom":
+            return [("output_source_priority", 0), ("back_to_grid_voltage", snap["back_to_grid_voltage"])]
+        return []
+
+    @staticmethod
+    def _label(key, value):
+        if value is None:
+            return "?"
+        s = SETTINGS_BY_KEY[key]
+        if s["validation"]["type"] == "enum":
+            return str(s["validation"]["options"].get(int(value), value)).split(" (")[0]
+        return f"{value:g} {s.get('unit', '')}".strip()
+
+    def plan(self, snap=None) -> dict:
+        snap = snap or self._snap_now()
+        cur = dict(snap)
+        phases = []
+        until = {"charge": f"charge current <= {CAL_TAIL_A:g} A at >= {CAL_TAIL_V:g} V for 2 min (cap 30 h)",
+                 "rest_top": "at least 30 min, then until the pack changes < 10 mV over 10 min (cap 3 h); sets SoC to 100%",
+                 "discharge": f"pack <= {CAL_FLOOR_V:g} V under load (house runs on the battery)",
+                 "rest_bottom": "same rest rule; measures capacity from top to floor",
+                 "recharge": f"charge current <= {CAL_TAIL_A:g} A at >= {CAL_TAIL_V:g} V for 2 min (cap 30 h)"}
+        for ph in CAL_PHASES:
+            steps = []
+            for k, v in self._phase_writes(ph, snap):
+                if cur.get(k) is not None and abs(cur[k] - v) < 1e-6:
+                    continue
+                steps.append({"key": k, "label": SETTINGS_BY_KEY[k]["label"], "from": cur.get(k), "to": v,
+                              "text": f"{SETTINGS_BY_KEY[k]['label']}: {self._label(k, cur.get(k))} -> {self._label(k, v)}"})
+                cur[k] = v
+            phases.append({"phase": ph, "label": CAL_PHASE_LABELS[ph], "writes": steps, "until": until[ph]})
+        restore = []
+        for k in CAL_RESTORE_ORDER:
+            if cur.get(k) is not None and snap.get(k) is not None and abs(cur[k] - snap[k]) > 1e-6:
+                restore.append({"key": k, "label": SETTINGS_BY_KEY[k]["label"], "from": cur[k], "to": snap[k],
+                                "text": f"{SETTINGS_BY_KEY[k]['label']}: {self._label(k, cur[k])} -> {self._label(k, snap[k])}"})
+        return {"snapshot": snap, "phases": phases, "restore": restore,
+                "chargectl": "paused (service stopped) at the start, restarted at the end or on any abort",
+                "aborts": [f"pack <= {CAL_ABORT_V:g} V under load", "inverter fault, or pack reads < 40 V (BMS trip)",
+                           f"pack >= {CAL_OVER_V:g} V for 1 min", "grid loss during charge, rests or recharge",
+                           "inverter link lost for 2 min", "Cancel in the app", "96 h total"],
+                "abort_action": "restore every setting above (output first), restart chargectl, record the reason",
+                "never": "equalize is never written; bulk/float change only inside a run"}
+
+    # -- poll thread -------------------------------------------------------
+    def step(self, s, writer) -> None:
+        """Called every poll loop. s is the latest good sample (dict) or None if this loop's read failed.
+        writer(key, value) -> result dict; only called from here (poll thread owns the port)."""
+        with self._lock:
+            if s is not None:
+                self.latest = s
+                self.last_sample_mono = s["mono"]
+            if getattr(self, "_resume_chargectl_only", False):
+                self._resume_chargectl_only = False
+                self.service("start")
+                self._save()
+            if self.run is None:
+                if self.pending_start and s is not None:
+                    self.pending_start = None
+                    self._start(s, writer)
+                return
+            run = self.run
+            if run["phase"] == "restoring":
+                if s is not None:
+                    self._restore_step(writer)
+                return
+            if self.pending_cancel:
+                self.pending_cancel = False
+                self._abort("cancelled from the app", writer if s is not None else None)
+                return
+            if s is None:
+                if self.mono() - self.last_sample_mono > CAL_LINK_LOSS_S:
+                    self._abort("lost the inverter link for 2 min", None)
+                return
+            self._record(s)
+            reason = self._abort_reason(s)
+            if reason:
+                self._abort(reason, writer)
+                return
+            getattr(self, "_phase_" + run["phase"])(s, writer)
+
+    def _timer(self, name, cond, mono) -> float:
+        """Seconds a condition has held (0 when false)."""
+        if not cond:
+            self._t.pop(name, None)
+            return 0.0
+        t0 = self._t.setdefault(name, mono)
+        return mono - t0
+
+    def _start(self, s, writer) -> None:
+        problems = self.preconditions()
+        if problems:
+            self.message = "start refused: " + "; ".join(problems)
+            return
+        wall = self.clock()
+        snap = self._snap_now()
+        was_active = bool(self.service("is-active"))
+        cid = self.cycles.cal_begin(wall, s["v"]) if self.cycles is not None else None
+        if self.cycles is not None:
+            self.cycles.suppress = True
+        self.run = {"id": cid, "started": wall, "phase": "charge", "status": "running", "reason": None,
+                    "snapshot": snap, "chargectl_was_active": was_active, "chargectl_paused": False,
+                    "phases": [], "writes": 0, "write_log": [], "rest_top_v": None, "rest_bottom_v": None,
+                    "capacity_ah": None, "capacity_wh": None, "last_wall": wall,
+                    "restore_tries": 0, "restore_next": 0.0, "restore_failed": []}
+        self._t, self._rest = {}, None
+        self._save()                                  # snapshot is on disk before anything changes
+        if was_active:
+            self.service("stop")
+            self.run["chargectl_paused"] = True
+            self._save()
+        self.message = None
+        self._open_phase("charge", s, writer)
+
+    def _open_phase(self, phase, s, writer) -> None:
+        run = self.run
+        run["phase"] = phase
+        run["phases"].append({"name": phase, "start": self.clock(), "end": None, "v_start": s["v"], "v_end": None,
+                              "ah_in": 0.0, "ah_out": 0.0, "wh_in": 0.0, "wh_out": 0.0, "rested_v": None, "note": None})
+        self._t, self._rest = {}, None
+        self._prev = None
+        self._save()
+        self._sync_cycle()
+        if not self._apply(self._phase_writes(phase, run["snapshot"]), writer):
+            self._abort(f"a {phase} setting didn't take (write or read-back failed twice)", writer)
+
+    def _close_phase(self, wall) -> None:
+        if self.run and self.run["phases"] and self.run["phases"][-1]["end"] is None:
+            ph = self.run["phases"][-1]
+            ph["end"] = wall
+            if self.latest is not None:
+                ph["v_end"] = self.latest["v"]
+
+    def _sync_cycle(self) -> None:
+        run = self.run
+        if self.cycles is None or run is None or run.get("id") is None:
+            return
+        self.cycles.cal_update(run["id"], phases=run["phases"], rest_top_v=run["rest_top_v"],
+                               rest_bottom_v=run["rest_bottom_v"], capacity_ah=run["capacity_ah"],
+                               capacity_wh=run["capacity_wh"], note=run.get("reason"))
+
+    def _record(self, s) -> None:
+        run = self.run
+        run["last_wall"] = s["wall"]
+        ph = run["phases"][-1] if run["phases"] else None
+        prev = getattr(self, "_prev", None)
+        if ph is not None and prev is not None:
+            dt = s["mono"] - prev["mono"]
+            if 0 < dt <= CYCLE_MAX_GAP_S:
+                ph["ah_in"] += (prev["chg"] + s["chg"]) / 2.0 * dt / 3600.0
+                ph["ah_out"] += (prev["dis"] + s["dis"]) / 2.0 * dt / 3600.0
+                ph["wh_in"] += (prev["v"] * prev["chg"] + s["v"] * s["chg"]) / 2.0 * dt / 3600.0
+                ph["wh_out"] += (prev["v"] * prev["dis"] + s["v"] * s["dis"]) / 2.0 * dt / 3600.0
+        self._prev = s
+        if self.cycles is not None:
+            self.cycles.cal_sample((s["mono"], s["wall"], s["v"], s["chg"], s["dis"], s["load_w"], s["pv_w"],
+                                    s["pct"], s["soc"]), run["phase"])
+
+    def _abort_reason(self, s):
+        run, mono, ph = self.run, s["mono"], self.run["phase"]
+        if self.clock() - run["started"] > CAL_MAX_S:
+            return "96 h limit reached"
+        if s["v"] < CAL_BMS_V:
+            return f"pack reads {s['v']:.1f} V (BMS trip or disconnect?)"
+        if s["fault"]:
+            return f"inverter fault {s['fault']}"
+        if self._timer("abort_v", s["v"] <= CAL_ABORT_V, mono) >= CAL_ABORT_HOLD_S:
+            return f"pack fell to {s['v']:.1f} V"
+        if self._timer("over_v", s["v"] >= CAL_OVER_V, mono) >= CAL_OVER_HOLD_S:
+            return f"pack reached {s['v']:.1f} V"
+        if ph != "discharge" and self._timer("grid", not s["grid"], mono) >= CAL_GRID_LOSS_S:
+            return f"grid lost during {ph.replace('_', ' ')}"
+        return None
+
+    def _tail(self, s, writer, done) -> None:
+        mono = s["mono"]
+        ph = self.run["phases"][-1]
+        if self._timer("tail", s["chg"] <= CAL_TAIL_A and s["v"] >= CAL_TAIL_V, mono) >= CAL_TAIL_HOLD_S:
+            done()
+            return
+        if self._timer("nochg", s["chg"] < 1.0 and s["v"] < CAL_TAIL_V - 0.8, mono) >= CAL_NOT_CHARGING_S:
+            self._abort("the charger isn't charging", writer)
+            return
+        if self.clock() - ph["start"] > CAL_CHARGE_CAP_S:
+            self._abort(f"{ph['name']} took longer than 30 h", writer)
+
+    def _phase_charge(self, s, writer) -> None:
+        def done():
+            self._close_phase(self.clock())
+            self._open_phase("rest_top", s, writer)
+        self._tail(s, writer, done)
+
+    def _phase_recharge(self, s, writer) -> None:
+        def done():
+            self._close_phase(self.clock())
+            if self.soc is not None:
+                self.soc.sync_full(self.clock(), "calibration recharge")
+            self.run["status"] = "done"
+            self.run["reason"] = None
+            self._begin_restore(writer)
+        self._tail(s, writer, done)
+
+    def _rest_step(self, s):
+        """Returns rested V once the rest rule is met, else None."""
+        ph = self.run["phases"][-1]
+        minute = int(s["wall"] // 60)
+        r = self._rest
+        if r is None:
+            r = self._rest = {"minute": minute, "sum": 0.0, "n": 0, "avgs": []}
+        if minute != r["minute"]:
+            if r["n"]:
+                r["avgs"].append(r["sum"] / r["n"])
+            r.update(minute=minute, sum=0.0, n=0)
+        r["sum"] += s["v"]
+        r["n"] += 1
+        elapsed = self.clock() - ph["start"]
+        avgs = r["avgs"]
+        stable = len(avgs) > CAL_REST_WINDOW_MIN and abs(avgs[-1] - avgs[-1 - CAL_REST_WINDOW_MIN]) < CAL_REST_DV
+        ph["dv_10min_mv"] = round(abs(avgs[-1] - avgs[-1 - CAL_REST_WINDOW_MIN]) * 1000.0, 1) \
+            if len(avgs) > CAL_REST_WINDOW_MIN else None
+        if (elapsed >= CAL_REST_MIN_S and stable) or elapsed >= CAL_REST_CAP_S:
+            last = avgs[-CAL_REST_WINDOW_MIN:] or [s["v"]]
+            ph["note"] = "stable" if stable else "3 h cap"
+            return sum(last) / len(last)
+        return None
+
+    def _phase_rest_top(self, s, writer) -> None:
+        v = self._rest_step(s)
+        if v is None:
+            return
+        run = self.run
+        run["phases"][-1]["rested_v"] = round(v, 3)
+        run["rest_top_v"] = round(v, 3)
+        if self.soc is not None:
+            self.soc.sync_full(self.clock(), "calibration top rest")
+        self._close_phase(self.clock())
+        self._open_phase("discharge", s, writer)
+
+    def _phase_discharge(self, s, writer) -> None:
+        mono = s["mono"]
+        floor = self._timer("floor", s["v"] <= CAL_FLOOR_V, mono) >= CAL_FLOOR_HOLD_S
+        # SBU hands the load back to utility at To grid; that is the floor too.
+        handed_back = self._timer("handback", s["dis"] < 1.0 and s["v"] <= CAL_FLOOR_V + 0.5, mono) >= 300
+        if not (floor or handed_back):
+            return
+        run = self.run
+        ph = run["phases"][-1]
+        ph["note"] = "floor reached" if floor else "inverter returned the load to utility"
+        run["capacity_ah"] = round(ph["ah_out"] - ph["ah_in"], 2)
+        run["capacity_wh"] = round(ph["wh_out"] - ph["wh_in"], 1)
+        self._close_phase(self.clock())
+        self._open_phase("rest_bottom", s, writer)
+
+    def _phase_rest_bottom(self, s, writer) -> None:
+        v = self._rest_step(s)
+        if v is None:
+            return
+        run = self.run
+        run["phases"][-1]["rested_v"] = round(v, 3)
+        run["rest_bottom_v"] = round(v, 3)
+        if self.soc is not None and run["capacity_ah"]:
+            self.soc.set_capacity(run["capacity_ah"], run["capacity_wh"], self.clock())
+        self._close_phase(self.clock())
+        self._open_phase("recharge", s, writer)
+
+    # -- writes -------------------------------------------------------------
+    def _write(self, key, value, writer, restoring=False) -> bool:
+        run = self.run
+        if writer is None:
+            return False
+        if not restoring and run["writes"] >= CAL_MAX_WRITES:
+            self.message = "write limit reached"
+            return False
+        for attempt in (1, 2):
+            gap = CAL_WRITE_GAP_S - (self.mono() - self.last_write_mono)
+            if gap > 0:
+                self.sleep(gap)
+            try:
+                res = writer(key, value) or {}
+            except Exception as exc:
+                res = {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+            self.last_write_mono = self.mono()
+            if not restoring:
+                run["writes"] += 1
+            run["write_log"] = (run["write_log"] + [{"t": self.clock(), "key": key, "value": value,
+                                                    "ok": bool(res.get("ok")), "try": attempt,
+                                                    "message": res.get("message")}])[-40:]
+            if res.get("ok"):
+                return True
+        return False
+
+    def _apply(self, writes, writer) -> bool:
+        for key, value in writes:
+            if value is None:
+                continue
+            cur = self.read(key)
+            if cur is not None and abs(cur - value) < 1e-6:
+                continue
+            if not self._write(key, value, writer):
+                return False
+        self._save()
+        return True
+
+    def _abort(self, reason, writer) -> None:
+        run = self.run
+        if run is None or run["phase"] == "restoring":
+            return
+        run["status"] = "aborted"
+        run["reason"] = reason
+        self.message = reason
+        self._close_phase(self.clock())
+        self._begin_restore(writer)
+
+    def _begin_restore(self, writer) -> None:
+        run = self.run
+        run["phase"] = "restoring"
+        run["restore_tries"] = 0
+        run["restore_next"] = 0.0
+        self._save()
+        self._sync_cycle()
+        if writer is not None:
+            self._restore_step(writer)
+
+    def _restore_step(self, writer) -> None:
+        run = self.run
+        if self.mono() < run.get("restore_next", 0.0):
+            return
+        snap = run["snapshot"]
+        if any(self.read(k) is None for k in CAL_RESTORE_ORDER if snap.get(k) is not None):
+            return                                   # wait until every setting has been read
+        failed = []
+        for key in CAL_RESTORE_ORDER:
+            want = snap.get(key)
+            if want is None:
+                continue
+            cur = self.read(key)
+            if cur is not None and abs(cur - want) < 1e-6:
+                continue
+            if not self._write(key, want, writer, restoring=True):
+                failed.append(key)
+        run["restore_tries"] = run.get("restore_tries", 0) + 1
+        if failed and run["restore_tries"] < CAL_RESTORE_MAX_TRIES:
+            run["restore_failed"] = failed
+            run["restore_next"] = self.mono() + CAL_RESTORE_RETRY_S
+            self._save()
+            return
+        run["restore_failed"] = failed
+        self._finish()
+
+    def _finish(self) -> None:
+        run = self.run
+        if run.get("chargectl_paused") or run.get("chargectl_was_active"):
+            self.service("start")
+            run["chargectl_paused"] = False
+        status = run["status"]
+        if run["restore_failed"]:
+            status = "restore_failed"
+            run["reason"] = (run.get("reason") or "") + \
+                f" (could not restore: {', '.join(run['restore_failed'])}; check the inverter)".strip()
+        end = self.clock()
+        if self.cycles is not None:
+            self._sync_cycle()
+            self.cycles.cal_end(run.get("id"), end, "done" if status == "done" else status, run.get("reason"))
+            self.cycles.suppress = False
+        self.last_run = {"id": run.get("id"), "status": status, "reason": run.get("reason"),
+                         "started": run["started"], "ended": end, "capacity_ah": run.get("capacity_ah"),
+                         "capacity_wh": run.get("capacity_wh"), "rest_top_v": run.get("rest_top_v"),
+                         "rest_bottom_v": run.get("rest_bottom_v"), "writes": run.get("writes"),
+                         "phases": [p["name"] for p in run["phases"]]}
+        self.run = None
+        self._t, self._rest = {}, None
+        self._save()
+
+    # -- status -------------------------------------------------------------
+    def status(self) -> dict:
+        with self._lock:
+            run, s = self.run, self.latest
+            now = self.clock()
+            out = {"ok": True, "state": "idle" if run is None else ("restoring" if run["phase"] == "restoring" else "running"),
+                   "active": run is not None, "starting": bool(self.pending_start), "message": self.message,
+                   "live": None if s is None else {"v": s["v"], "charge_a": s["chg"], "discharge_a": s["dis"],
+                                                   "grid": s["grid"], "output_mode": s["out_mode"]},
+                   "last_run": self.last_run, "phase_names": list(CAL_PHASES), "phase_labels": CAL_PHASE_LABELS}
+            if run is not None:
+                ph = run["phases"][-1] if run["phases"] else None
+                out["run"] = {"id": run.get("id"), "phase": run["phase"],
+                              "phase_label": CAL_PHASE_LABELS.get(run["phase"], run["phase"]),
+                              "started": run["started"], "elapsed_s": round(now - run["started"], 1),
+                              "phase_started": ph["start"] if ph else None,
+                              "phase_elapsed_s": round(now - ph["start"], 1) if ph else None,
+                              "status": run["status"], "reason": run.get("reason"), "phases": run["phases"],
+                              "rest_top_v": run["rest_top_v"], "rest_bottom_v": run["rest_bottom_v"],
+                              "capacity_ah": run["capacity_ah"], "capacity_wh": run["capacity_wh"],
+                              "writes": run["writes"], "recent_writes": run["write_log"][-10:],
+                              "restore_failed": run.get("restore_failed"), "snapshot": run["snapshot"],
+                              "chargectl_paused": run.get("chargectl_paused")}
+            else:
+                problems = self.preconditions()
+                out["can_start"] = not problems
+                out["problems"] = problems
+                out["plan"] = self.plan()
+                out["confirm_token"] = self.token()
+                out["token_ttl_s"] = CAL_TOKEN_TTL_S
+            return out
+
+    def brief(self):
+        with self._lock:
+            run = self.run
+            if run is None:
+                return {"active": False, "last_status": (self.last_run or {}).get("status")}
+            return {"active": True, "phase": run["phase"], "phase_label": CAL_PHASE_LABELS.get(run["phase"], run["phase"]),
+                    "elapsed_s": round(self.clock() - run["started"], 1)}
+
+
+calibrator = None
+
+
+def calibration_writer(ser):
+    """Production writer for the Calibrator: validated Modbus write + read-back, logged like app writes."""
+    def write(key, value):
+        s = SETTINGS_BY_KEY[key]
+        value, raw = validate_value(s, value)
+        res = run_write_job(ser, WriteJob(s, value, raw))
+        res["by"] = "calibration"
+        log_write(key, res)
+        return res
+    return write
+
+
+def handle_calibration_request(method, path, body):
+    if calibrator is None:
+        return 503, {"ok": False, "message": "calibration is not available"}
+    if method == "GET" and path == "/api/v1/calibration/status":
+        return 200, calibrator.status()
+    if method == "POST" and path == "/api/v1/calibration/start":
+        if not isinstance(body, dict) or body.get("accept") != "START CALIBRATION":
+            return 400, {"ok": False, "message": 'body must include "accept": "START CALIBRATION" and "confirm"'}
+        code, payload = calibrator.request_start(body.get("confirm"))
+        if code == 202:
+            wake.set()
+        return code, payload
+    if method == "POST" and path == "/api/v1/calibration/cancel":
+        code, payload = calibrator.request_cancel()
+        wake.set()
+        return code, payload
+    return 404, {"ok": False, "message": "not found"}
 
 
 def remember(history, regs, activity: Activity, ext: deque = None) -> None:
@@ -2172,6 +3058,8 @@ def snapshot_now() -> dict:
         **link_api,
         "energy": energy.summary() if energy is not None else None,
         "cycle": cycles.brief() if cycles is not None else None,
+        "soc_counted": soc_counter.api() if soc_counter is not None else None,
+        "calibration": calibrator.brief() if calibrator is not None else None,
         "history": downsample_history(),
     }
 
@@ -2807,6 +3695,12 @@ class ApiHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
             self._json(code, payload)
+        elif path == "/api/v1/calibration/status":
+            try:
+                code, payload = handle_calibration_request("GET", path, None)
+            except Exception as exc:
+                code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+            self._json(code, payload)
         elif path == "/api/v1/cycles" or path == "/api/v1/cycles/last":
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
             try:
@@ -2842,6 +3736,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/cycles?type=consumption|calibration&limit=N",
                         "GET /api/v1/cycles/last?type=consumption|calibration&points=N",
                         "POST /api/v1/tallies/reset",
+                        "GET /api/v1/calibration/status",
+                        "POST /api/v1/calibration/start",
+                        "POST /api/v1/calibration/cancel",
                     ],
                 },
             )
@@ -2855,6 +3752,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/tallies/reset":
             self._post_tallies_reset()
+            return
+        if path in ("/api/v1/calibration/start", "/api/v1/calibration/cancel"):
+            self._post_calibration(path)
             return
         if path != "/api/v1/set":
             self._json(404, {"error": "not found"})
@@ -2885,6 +3785,10 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         if not WRITES_ENABLED or not setting.get("enabled", True):
             self._json(403, {"ok": False, "message": "writes are disabled for this setting"})
+            return
+        if calibrator is not None and (calibrator.active or calibrator.pending_start):
+            # chargectl and the app must not fight a calibration run.
+            self._json(409, {"ok": False, "message": "a battery calibration is running; settings are locked until it ends"})
             return
         try:
             value, raw = validate_value(setting, value)
@@ -2919,6 +3823,29 @@ class ApiHandler(BaseHTTPRequestHandler):
         finally:
             write_lock.release()
 
+
+    def _post_calibration(self, path) -> None:
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._json(415, {"ok": False, "message": "Content-Type must be application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length < 0 or length > 1024:
+            self._json(400, {"ok": False, "message": "bad body length"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length)) if length else {}
+        except Exception:
+            self._json(400, {"ok": False, "message": "body must be JSON"})
+            return
+        try:
+            code, payload = handle_calibration_request("POST", path, body)
+        except Exception as exc:
+            code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+        self._json(code, payload)
 
     def _post_tallies_reset(self) -> None:
         """Zero Charging/Discharging minute totals. Never touches the inverter."""
@@ -3022,12 +3949,25 @@ def main() -> None:
     except Exception as exc:
         energy = None
         print(f"  energy metering disabled: {type(exc).__name__}: {exc}", flush=True)
-    global cycles
+    global cycles, soc_counter, calibrator
     try:
         cycles = CycleTracker()
     except Exception as exc:
         cycles = None
         print(f"  cycle tracking disabled: {type(exc).__name__}: {exc}", flush=True)
+    try:
+        soc_counter = SocCounter()
+    except Exception as exc:
+        soc_counter = None
+        print(f"  counted SoC disabled: {type(exc).__name__}: {exc}", flush=True)
+    try:
+        # Never starts a run by itself; a run found in progress is restored, not resumed.
+        calibrator = Calibrator(cycles_store=cycles, soc=soc_counter)
+        if calibrator.active and cycles is not None:
+            cycles.suppress = True
+    except Exception as exc:
+        calibrator = None
+        print(f"  calibration disabled: {type(exc).__name__}: {exc}", flush=True)
     start_api()
     threading.Thread(target=discovery_thread, daemon=True).start()
     print("\033[2J\033[H\033[36;1mPOW-HVM6\033[0m\n\n  opening serial...", flush=True)
@@ -3043,6 +3983,7 @@ def main() -> None:
     disch_field = next(field for field in FIELDS if field.label == "Discharging")
     while True:
         t0 = time.monotonic()
+        regs0 = None
         try:
             if ser is None or not ser.is_open:
                 ser = open_port()
@@ -3059,6 +4000,12 @@ def main() -> None:
                 lat1 = rtt
                 err1 = ""
                 remember(history, regs, activity, history_ext)
+                regs0 = regs
+                if soc_counter is not None:
+                    try:
+                        soc_counter.note(time.monotonic(), time.time(), regs[5] / 10.0, float(regs[7]), float(regs[8]))
+                    except Exception:
+                        pass
                 if energy is not None:
                     try:
                         energy.note(time.monotonic(), time.time(), regs[5] / 10.0, float(regs[7]),
@@ -3100,6 +4047,19 @@ def main() -> None:
                     err2 = ""
                 if dead:
                     ser = close_port(ser)
+            if calibrator is not None:
+                try:
+                    if ser is not None and not err1 and regs0 is not None:
+                        calibrator.step({"mono": time.monotonic(), "wall": time.time(), "v": regs0[5] / 10.0,
+                                         "chg": float(regs0[7]), "dis": float(regs0[8]), "load_w": float(regs0[11]),
+                                         "pv_w": float(regs0[4]), "pct": float(regs0[13]), "soc": float(regs0[6]),
+                                         "grid": FeedTracker.grid_up(regs0), "fault": regs0[29],
+                                         "out_mode": regs0[36], "chg_mode": regs0[35]},
+                                        calibration_writer(ser))
+                    else:
+                        calibrator.step(None, None)
+                except Exception as exc:
+                    print(f"  calibration step error: {type(exc).__name__}: {exc}", flush=True)
             if ser is not None and not err1:
                 probe_settings_regs(ser)
                 process_write_jobs(ser)

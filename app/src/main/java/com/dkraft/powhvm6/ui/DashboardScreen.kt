@@ -87,6 +87,11 @@ fun DashboardScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         if (vm.isFieldVisible(feed.id)) groups.getOrPut(feed.group) { mutableListOf() }.add(0, feed)
     }
 
+    // Counted SoC (remaining Ah / capacity) in Battery; "uncalibrated" until a calibration run.
+    com.dkraft.powhvm6.socField(snap.socCounted)?.let { sf ->
+        if (vm.isFieldVisible(sf.id)) groups.getOrPut(sf.group) { mutableListOf() }.add(sf)
+    }
+
     // Energy tiles (W in/out now, Wh today) sit right after Battery. No tiles on an older Pi script.
     for (f in com.dkraft.powhvm6.energyFields(snap.energy)) {
         if (vm.isFieldVisible(f.id)) groups.getOrPut(f.group) { mutableListOf() }.add(f)
@@ -132,6 +137,10 @@ fun DashboardScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
                     color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
                 )
             }
+        }
+
+        if (snap.calibration?.active == true) {
+            item { CalibrationCard(vm, compact = true) }
         }
 
         for ((groupName, fields) in orderGroups(groups)) {

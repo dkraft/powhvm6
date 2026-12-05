@@ -90,6 +90,10 @@ data class Snapshot(
     val piLink: PiLink? = null,
     /** Null when the Pi script predates energy metering. */
     val energy: EnergyInfo? = null,
+    /** Coulomb-counted SoC (Pi script v1.18+). */
+    val socCounted: SocCounted? = null,
+    /** Calibration state (Pi script v1.18+). */
+    val calibration: CalBrief? = null,
     /** When this snapshot was received (epoch ms); history ageS is relative to it. */
     val fetchedMs: Long = System.currentTimeMillis()
 )
@@ -133,7 +137,9 @@ object Api {
             history = hist,
             feed = parseFeed(o),
             piLink = parsePiLink(o),
-            energy = parseEnergy(o)
+            energy = parseEnergy(o),
+            socCounted = CalibrationApi.parseSoc(o.optJSONObject("soc_counted")),
+            calibration = CalibrationApi.parseBrief(o.optJSONObject("calibration"))
         )
     }
 

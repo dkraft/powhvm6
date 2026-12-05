@@ -1,0 +1,8 @@
+[Unit]
+Description=POW-HVM6 calibration guard (restarts the inverter script if it dies mid-run)
+
+[Service]
+Type=oneshot
+User=pi
+Group=pi
+ExecStart=/usr/local/sbin/powhvm6-calguard.sh

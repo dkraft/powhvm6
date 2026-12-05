@@ -28,7 +28,10 @@ data class CycleSummary(
     val gridLost: Boolean,
     val phases: List<CyclePhase> = emptyList(),
     val restTopV: Double? = null,
-    val restBottomV: Double? = null
+    val restBottomV: Double? = null,
+    val capacityAh: Double? = null,
+    val capacityWh: Double? = null,
+    val status: String? = null
 )
 
 /** One point of a cycle's minute series (averaged when the Pi downsamples). */
@@ -94,7 +97,10 @@ object CyclesApi {
                 gridLost = it.optBoolean("grid_lost", false),
                 phases = phases,
                 restTopV = optD(it, "rest_top_v"),
-                restBottomV = optD(it, "rest_bottom_v")
+                restBottomV = optD(it, "rest_bottom_v"),
+                capacityAh = optD(it, "capacity_ah"),
+                capacityWh = optD(it, "capacity_wh"),
+                status = optS(it, "status")
             )
         }
         val series = mutableListOf<CyclePoint>()
