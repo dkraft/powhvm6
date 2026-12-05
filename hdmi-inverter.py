@@ -19,6 +19,11 @@ Energy metering: battery watts in/out (volts x amps), load and PV watts,
 integrated to watt-hours and stored as one-minute rows in ~/powhvm6-energy.db
 (GET /api/v1/energy, GET /api/v1/energy/minutes, and an "energy" block in
 /api/v1/now). Read-only: nothing here writes to the inverter.
+
+Battery cycles: battery-only use (grid loss, SBU output, or discharge current)
+is detected into "consumption" cycles with a one-minute series in
+~/powhvm6-cycles.db (GET /api/v1/cycles, GET /api/v1/cycles/last?type=...).
+The "calibration" type exists but stays empty until a later release.
 """
 import collections
 import datetime
@@ -1694,6 +1699,415 @@ energy = None   # EnergyMeter, created in main(); None keeps the script working 
 history_ext: deque = deque(maxlen=HISTORY_KEEP)   # (stamp, battery V, load W, PV W), same stamps as `history`
 
 
+# ---------------------------------------------------------------------------
+# Battery cycles (read-only with respect to the inverter).
+#
+# A "consumption" cycle is battery-only use: it starts when the grid is lost,
+# the output priority is SBU (and the pack isn't charging), or the discharge
+# current is at least CYCLE_DIS_A, held for CYCLE_START_S. It ends when the
+# pack has been charging, or idle on Utility first with the grid up, for
+# CYCLE_END_S. Cycles shorter than CYCLE_MIN_S are dropped. Each cycle keeps a
+# summary row and a one-minute series in ~/powhvm6-cycles.db (WAL, about one
+# small write per minute while a cycle runs, nothing otherwise).
+#
+# A "calibration" cycle is the same record with phases and rested voltages.
+# Nothing writes one yet (the calibration run itself is a later release);
+# GET /api/v1/cycles/last?type=calibration is empty until then.
+# ---------------------------------------------------------------------------
+CYCLES_DB = os.path.expanduser("~/powhvm6-cycles.db")
+CYCLE_DIS_A = 1.0               # discharge amps that count as battery use
+CYCLE_START_S = 30.0
+CYCLE_END_S = 60.0
+CYCLE_MIN_S = 120.0
+CYCLE_GAP_S = 120.0             # no good samples for this long closes an open cycle
+CYCLE_MAX_GAP_S = 15.0          # integration gap limit (same as the energy meter)
+CYCLE_KEEP_CONSUMPTION = 200
+CYCLE_KEEP_CALIBRATION = 50
+CYCLE_TYPES = ("consumption", "calibration")
+CYCLE_PHASES = ("charge", "rest_top", "discharge", "rest_bottom", "recharge")
+CYCLE_SERIES_DEFAULT = 360
+CYCLE_SERIES_MAX = 2000
+CYCLE_SUM_COLS = ("wh_in", "wh_out", "ah_in", "ah_out", "wh_load", "wh_pv")
+
+
+class CycleTracker:
+    """Detects battery-only use and stores cycles plus their minute series."""
+
+    def __init__(self, path=None):
+        self.path = path or CYCLES_DB
+        self._lock = threading.RLock()
+        self.db = None
+        self.error = None
+        self.cand = None            # samples while a start is being confirmed
+        self.cand_t0 = None
+        self.cand_trigger = None
+        self.cyc = None             # open consumption cycle (dict)
+        self.bucket = None          # open one-minute bucket of the open cycle
+        self.end_t0 = None          # (mono, wall, reason) when an end condition began
+        self.last_mono = None
+        self.prev = None            # previous sample, for the trapezoid
+        self._last_prune = 0.0
+        try:
+            self._open()
+            self._recover()
+        except Exception as exc:
+            self.db = None
+            self.error = f"{type(exc).__name__}: {exc}"
+            print(f"  cycles db disabled: {self.error}", flush=True)
+
+    # -- storage -------------------------------------------------------
+    def _open(self) -> None:
+        db = sqlite3.connect(self.path, check_same_thread=False, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=NORMAL")
+        db.executescript("""
+            CREATE TABLE IF NOT EXISTS cycle (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL,
+                start_ts REAL NOT NULL, end_ts REAL, last_ts REAL NOT NULL,
+                trigger TEXT, end_reason TEXT, status TEXT,
+                v_start REAL, v_end REAL, v_min REAL, v_max REAL,
+                wh_in REAL NOT NULL DEFAULT 0, wh_out REAL NOT NULL DEFAULT 0,
+                ah_in REAL NOT NULL DEFAULT 0, ah_out REAL NOT NULL DEFAULT 0,
+                wh_load REAL NOT NULL DEFAULT 0, wh_pv REAL NOT NULL DEFAULT 0,
+                peak_out_w REAL NOT NULL DEFAULT 0, peak_in_w REAL NOT NULL DEFAULT 0,
+                grid_lost INTEGER NOT NULL DEFAULT 0,
+                phases TEXT,                 -- calibration: JSON list of {name,start,end,...}
+                rest_top_v REAL, rest_bottom_v REAL,
+                note TEXT
+            );
+            CREATE INDEX IF NOT EXISTS cycle_type_start ON cycle(type, start_ts);
+            CREATE TABLE IF NOT EXISTS cycle_minute (
+                cycle_id INTEGER NOT NULL, ts INTEGER NOT NULL,
+                phase TEXT,
+                n INTEGER NOT NULL,
+                v REAL, v_min REAL, v_max REAL,
+                in_w REAL, out_w REAL, load_w REAL, pv_w REAL, pct REAL, soc REAL,
+                wh_in REAL, wh_out REAL, ah_in REAL, ah_out REAL,
+                PRIMARY KEY (cycle_id, ts)
+            );
+        """)
+        self.db = db
+
+    def _recover(self) -> None:
+        """A consumption cycle left open by a restart is closed at its last checkpoint."""
+        rows = self.db.execute("SELECT id, start_ts, last_ts FROM cycle WHERE type='consumption' AND end_ts IS NULL").fetchall()
+        for r in rows:
+            if r["last_ts"] - r["start_ts"] < CYCLE_MIN_S:
+                self._delete(r["id"])
+            else:
+                self.db.execute("UPDATE cycle SET end_ts=last_ts, end_reason='restart', status='done' WHERE id=?", (r["id"],))
+
+    def _delete(self, cid) -> None:
+        self.db.execute("DELETE FROM cycle_minute WHERE cycle_id=?", (cid,))
+        self.db.execute("DELETE FROM cycle WHERE id=?", (cid,))
+
+    def prune(self) -> None:
+        if self.db is None:
+            return
+        for typ, keep in (("consumption", CYCLE_KEEP_CONSUMPTION), ("calibration", CYCLE_KEEP_CALIBRATION)):
+            rows = self.db.execute(
+                "SELECT id FROM cycle WHERE type=? AND end_ts IS NOT NULL ORDER BY start_ts DESC LIMIT -1 OFFSET ?",
+                (typ, keep)).fetchall()
+            for r in rows:
+                self._delete(r["id"])
+
+    # -- detection -----------------------------------------------------
+    @staticmethod
+    def _condition(grid_up, out_mode, chg_a, dis_a):
+        """(battery_in_use, trigger_name)"""
+        if not grid_up:
+            return True, "grid_loss"
+        if dis_a >= CYCLE_DIS_A:
+            return True, "discharge"
+        if out_mode == 2 and chg_a < CYCLE_DIS_A:
+            return True, "sbu"
+        return False, None
+
+    def note(self, mono, wall, volts, chg_a, dis_a, load_w, pv_w, pct, soc, grid_up, out_mode):
+        """Feed one good block-0 sample. Never raises into the poll loop's metering path."""
+        if self.db is None:
+            return
+        with self._lock:
+            sample = (mono, wall, volts, chg_a, dis_a, load_w, pv_w, pct, soc)
+            if self.last_mono is not None and mono - self.last_mono > CYCLE_GAP_S:
+                self._gap_close_locked()
+            self.last_mono = mono
+            use, trigger = self._condition(grid_up, out_mode, chg_a, dis_a)
+            if self.cyc is None:
+                if not use:
+                    self.cand = None
+                    return
+                if self.cand is None:
+                    self.cand, self.cand_t0, self.cand_trigger = [], mono, trigger
+                elif trigger == "grid_loss" or self.cand_trigger == "sbu":
+                    self.cand_trigger = trigger
+                self.cand.append(sample)
+                if mono - self.cand_t0 >= CYCLE_START_S:
+                    self._begin_locked(self.cand_trigger)
+                    for s in self.cand:
+                        self._feed_locked(s)
+                    self.cand = None
+                    self.end_t0 = None
+                return
+            self._feed_locked(sample)
+            if not grid_up:
+                self.cyc["grid_lost"] = 1
+            charging = chg_a >= CYCLE_DIS_A and dis_a < CYCLE_DIS_A
+            if charging or not use:
+                if self.end_t0 is None:
+                    self.end_t0 = (mono, wall, "charging" if charging else "idle")
+                elif mono - self.end_t0[0] >= CYCLE_END_S:
+                    self._end_locked(self.end_t0[1], self.end_t0[2])
+            else:
+                self.end_t0 = None
+
+    def tick(self, mono, wall) -> None:
+        """Called every poll loop: closes an open cycle after a long data gap, prunes hourly."""
+        if self.db is None:
+            return
+        with self._lock:
+            if self.cyc is not None and self.last_mono is not None and mono - self.last_mono > CYCLE_GAP_S:
+                self._gap_close_locked()
+            if self.cyc is None and self.cand is not None and self.last_mono is not None \
+                    and mono - self.last_mono > CYCLE_MAX_GAP_S:
+                self.cand = None
+            if wall - self._last_prune > 3600:
+                self._last_prune = wall
+                self.prune()
+
+    def _gap_close_locked(self) -> None:
+        self.cand = None
+        if self.cyc is not None:
+            self._end_locked(self.cyc["last_ts"], "data_gap")
+
+    def _begin_locked(self, trigger) -> None:
+        first = self.cand[0]
+        wall0 = first[1]
+        cur = self.db.execute(
+            "INSERT INTO cycle (type,start_ts,last_ts,trigger,status,v_start,v_min,v_max) VALUES ('consumption',?,?,?,'running',?,?,?)",
+            (wall0, wall0, trigger, first[2], first[2], first[2]))
+        self.cyc = {"id": cur.lastrowid, "type": "consumption", "start_ts": wall0, "last_ts": wall0,
+                    "trigger": trigger, "v_start": first[2], "v_end": first[2], "v_min": first[2], "v_max": first[2],
+                    "peak_out_w": 0.0, "peak_in_w": 0.0, "grid_lost": 0,
+                    **{k: 0.0 for k in CYCLE_SUM_COLS}}
+        self.bucket = None
+        self.prev = None
+
+    def _feed_locked(self, s) -> None:
+        mono, wall, volts, chg_a, dis_a, load_w, pv_w, pct, soc = s
+        c = self.cyc
+        in_w, out_w = volts * chg_a, volts * dis_a
+        minute = int(wall // 60) * 60
+        if self.bucket is not None and self.bucket["ts"] != minute:
+            self._flush_locked()
+            self.bucket = None
+        if self.bucket is None:
+            self.bucket = {"ts": minute, "n": 0, "v_sum": 0.0, "v_min": volts, "v_max": volts,
+                           "in_sum": 0.0, "out_sum": 0.0, "load_sum": 0.0, "pv_sum": 0.0,
+                           "pct_sum": 0.0, "soc_sum": 0.0, "wh_in": 0.0, "wh_out": 0.0,
+                           "ah_in": 0.0, "ah_out": 0.0}
+        b = self.bucket
+        if self.prev is not None:
+            dt = mono - self.prev[0]
+            if 0 < dt <= CYCLE_MAX_GAP_S:
+                p = self.prev
+                dwh_in = (p[2] * p[3] + in_w) / 2.0 * dt / 3600.0
+                dwh_out = (p[2] * p[4] + out_w) / 2.0 * dt / 3600.0
+                dah_in = (p[3] + chg_a) / 2.0 * dt / 3600.0
+                dah_out = (p[4] + dis_a) / 2.0 * dt / 3600.0
+                dwh_load = (p[5] + load_w) / 2.0 * dt / 3600.0
+                dwh_pv = (p[6] + pv_w) / 2.0 * dt / 3600.0
+                for tgt in (c, b):
+                    tgt["wh_in"] += dwh_in
+                    tgt["wh_out"] += dwh_out
+                    tgt["ah_in"] += dah_in
+                    tgt["ah_out"] += dah_out
+                c["wh_load"] += dwh_load
+                c["wh_pv"] += dwh_pv
+        self.prev = s
+        b["n"] += 1
+        b["v_sum"] += volts
+        b["v_min"] = min(b["v_min"], volts)
+        b["v_max"] = max(b["v_max"], volts)
+        b["in_sum"] += in_w
+        b["out_sum"] += out_w
+        b["load_sum"] += load_w
+        b["pv_sum"] += pv_w
+        b["pct_sum"] += pct
+        b["soc_sum"] += soc
+        c["last_ts"] = wall
+        c["v_end"] = volts
+        c["v_min"] = min(c["v_min"], volts)
+        c["v_max"] = max(c["v_max"], volts)
+        c["peak_out_w"] = max(c["peak_out_w"], out_w)
+        c["peak_in_w"] = max(c["peak_in_w"], in_w)
+
+    def _flush_locked(self) -> None:
+        """Write the open minute and checkpoint the cycle row (idempotent: safe to call mid-minute)."""
+        c, b = self.cyc, self.bucket
+        if c is None or self.db is None:
+            return
+        try:
+            if b is not None and b["n"]:
+                n = b["n"]
+                self.db.execute(
+                    "INSERT OR REPLACE INTO cycle_minute (cycle_id,ts,phase,n,v,v_min,v_max,in_w,out_w,load_w,pv_w,pct,soc,wh_in,wh_out,ah_in,ah_out) "
+                    "VALUES (?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (c["id"], b["ts"], n, b["v_sum"] / n, b["v_min"], b["v_max"], b["in_sum"] / n, b["out_sum"] / n,
+                     b["load_sum"] / n, b["pv_sum"] / n, b["pct_sum"] / n, b["soc_sum"] / n,
+                     b["wh_in"], b["wh_out"], b["ah_in"], b["ah_out"]))
+            self.db.execute(
+                "UPDATE cycle SET last_ts=?, v_end=?, v_min=?, v_max=?, wh_in=?, wh_out=?, ah_in=?, ah_out=?, wh_load=?, wh_pv=?, "
+                "peak_out_w=?, peak_in_w=?, grid_lost=? WHERE id=?",
+                (c["last_ts"], c["v_end"], c["v_min"], c["v_max"], c["wh_in"], c["wh_out"], c["ah_in"], c["ah_out"],
+                 c["wh_load"], c["wh_pv"], c["peak_out_w"], c["peak_in_w"], c["grid_lost"], c["id"]))
+            self.error = None
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+
+    def _end_locked(self, end_ts, reason) -> None:
+        c = self.cyc
+        if c is None:
+            return
+        self._flush_locked()
+        try:
+            end_ts = max(end_ts, c["start_ts"])
+            if end_ts - c["start_ts"] < CYCLE_MIN_S:
+                self._delete(c["id"])
+            else:
+                self.db.execute("UPDATE cycle SET end_ts=?, end_reason=?, status='done' WHERE id=?", (end_ts, reason, c["id"]))
+                self.prune()
+        except Exception as exc:
+            self.error = f"{type(exc).__name__}: {exc}"
+        self.cyc = self.bucket = self.end_t0 = self.prev = None
+
+    def flush_partial(self) -> None:
+        """On shutdown: checkpoint the open cycle (it is closed as 'restart' on the next start)."""
+        with self._lock:
+            self._flush_locked()
+
+    # -- reads ---------------------------------------------------------
+    def brief(self) -> dict:
+        with self._lock:
+            c = self.cyc
+            return {"active": c is not None,
+                    "since_epoch": c["start_ts"] if c else None,
+                    "candidate": self.cand is not None and c is None}
+
+    @staticmethod
+    def _iso(ts):
+        return None if ts is None else datetime.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+    def _summary(self, r, live=None) -> dict:
+        d = dict(r)
+        if live is not None:
+            d.update({k: live[k] for k in CYCLE_SUM_COLS + ("v_end", "v_min", "v_max", "peak_out_w", "peak_in_w", "grid_lost", "last_ts")})
+        end = d["end_ts"] if d["end_ts"] is not None else d["last_ts"]
+        dur = max(0.0, end - d["start_ts"])
+        out = {
+            "id": d["id"], "type": d["type"],
+            "active": d["end_ts"] is None,
+            "status": d["status"] or ("running" if d["end_ts"] is None else "done"),
+            "start": self._iso(d["start_ts"]), "end": self._iso(d["end_ts"]),
+            "start_epoch": d["start_ts"], "end_epoch": d["end_ts"], "last_epoch": d["last_ts"],
+            "duration_s": round(dur, 1),
+            "trigger": d["trigger"], "end_reason": d["end_reason"],
+            "v_start": _r(d["v_start"], 2), "v_end": _r(d["v_end"], 2),
+            "v_min": _r(d["v_min"], 2), "v_max": _r(d["v_max"], 2),
+            "wh_out": round(d["wh_out"], 2), "wh_in": round(d["wh_in"], 2),
+            "ah_out": round(d["ah_out"], 3), "ah_in": round(d["ah_in"], 3),
+            "wh_load": round(d["wh_load"], 2), "wh_pv": round(d["wh_pv"], 2),
+            "avg_out_w": round(d["wh_out"] * 3600.0 / dur, 1) if dur > 0 else 0.0,
+            "peak_out_w": round(d["peak_out_w"], 1), "peak_in_w": round(d["peak_in_w"], 1),
+            "grid_lost": bool(d["grid_lost"]),
+        }
+        if d["type"] == "calibration":
+            try:
+                phases = json.loads(d["phases"]) if d["phases"] else []
+            except ValueError:
+                phases = []
+            out["phases"] = phases
+            out["rest_top_v"] = _r(d["rest_top_v"], 3)
+            out["rest_bottom_v"] = _r(d["rest_bottom_v"], 3)
+            out["note"] = d["note"]
+        return out
+
+    def last(self, typ, points=CYCLE_SERIES_DEFAULT) -> dict:
+        """GET /api/v1/cycles/last: newest cycle of a type, with a downsampled minute series."""
+        base = {"ok": True, "type": typ, "cycle": None, "series": [], "series_minutes": 0}
+        if typ == "calibration":
+            base["phases_schema"] = list(CYCLE_PHASES)
+        if self.db is None:
+            base.update(ok=False, message="cycle storage is not running", error=self.error)
+            return base
+        points = max(10, min(CYCLE_SERIES_MAX, int(points)))
+        with self._lock:
+            row = self.db.execute("SELECT * FROM cycle WHERE type=? ORDER BY start_ts DESC, id DESC LIMIT 1", (typ,)).fetchone()
+            if row is None:
+                return base
+            live = None
+            if self.cyc is not None and self.cyc["id"] == row["id"]:
+                self._flush_locked()
+                live = self.cyc
+                row = self.db.execute("SELECT * FROM cycle WHERE id=?", (row["id"],)).fetchone()
+            mins = self.db.execute("SELECT * FROM cycle_minute WHERE cycle_id=? ORDER BY ts", (row["id"],)).fetchall()
+            base["cycle"] = self._summary(row, live)
+        base["series_minutes"] = len(mins)
+        base["series"] = self._downsample(mins, points)
+        return base
+
+    def list(self, typ=None, limit=20) -> dict:
+        """GET /api/v1/cycles: recent cycle summaries (no series), newest first."""
+        if self.db is None:
+            return {"ok": False, "message": "cycle storage is not running", "cycles": []}
+        limit = max(1, min(200, int(limit)))
+        with self._lock:
+            if typ:
+                rows = self.db.execute("SELECT * FROM cycle WHERE type=? ORDER BY start_ts DESC, id DESC LIMIT ?", (typ, limit)).fetchall()
+            else:
+                rows = self.db.execute("SELECT * FROM cycle ORDER BY start_ts DESC, id DESC LIMIT ?", (limit,)).fetchall()
+            return {"ok": True, "cycles": [self._summary(r) for r in rows]}
+
+    @staticmethod
+    def _downsample(mins, points):
+        n = len(mins)
+        if n == 0:
+            return []
+        groups = []
+        if n <= points:
+            groups = [[m] for m in mins]
+        else:
+            for i in range(points):
+                lo, hi = i * n // points, (i + 1) * n // points
+                if hi > lo:
+                    groups.append(mins[lo:hi])
+        out = []
+        for g in groups:
+            k = len(g)
+            def avg(col):
+                vals = [m[col] for m in g if m[col] is not None]
+                return sum(vals) / len(vals) if vals else None
+            out.append({
+                "t": int(sum(m["ts"] for m in g) / k) + 30,
+                "v": _r(avg("v"), 2),
+                "v_min": _r(min(m["v_min"] for m in g), 2), "v_max": _r(max(m["v_max"] for m in g), 2),
+                "in_w": _r(avg("in_w"), 1), "out_w": _r(avg("out_w"), 1),
+                "load_w": _r(avg("load_w"), 1), "pv_w": _r(avg("pv_w"), 1),
+                "pct": _r(avg("pct"), 1), "soc": _r(avg("soc"), 1),
+                "phase": g[0]["phase"],
+            })
+        return out
+
+
+def _r(v, places):
+    return None if v is None else round(v, places)
+
+
+cycles = None
+
+
 def remember(history, regs, activity: Activity, ext: deque = None) -> None:
     now = time.monotonic()
     activity.note(now, regs[7], regs[8])
@@ -1757,6 +2171,7 @@ def snapshot_now() -> dict:
         **feed_api,
         **link_api,
         "energy": energy.summary() if energy is not None else None,
+        "cycle": cycles.brief() if cycles is not None else None,
         "history": downsample_history(),
     }
 
@@ -2329,6 +2744,25 @@ def handle_energy_request(path: str, query: str):
     return 200, energy.api()
 
 
+def handle_cycles_request(path: str, query: str):
+    """Read-only cycle endpoints. Returns (code, payload)."""
+    if cycles is None:
+        return 503, {"ok": False, "message": "cycle tracking is not running"}
+    q = parse_qs(query)
+    typ = (q.get("type") or [""])[0]
+    if typ and typ not in CYCLE_TYPES:
+        return 400, {"ok": False, "message": "type must be consumption or calibration"}
+    try:
+        if path == "/api/v1/cycles/last":
+            points = int((q.get("points") or [str(CYCLE_SERIES_DEFAULT)])[0])
+            return 200, cycles.last(typ or "consumption", points)
+        if path == "/api/v1/cycles":
+            return 200, cycles.list(typ or None, int((q.get("limit") or ["20"])[0]))
+    except ValueError:
+        return 400, {"ok": False, "message": "points and limit must be whole numbers"}
+    return 404, {"ok": False, "message": "not found"}
+
+
 class ApiHandler(BaseHTTPRequestHandler):
     server_version = "PowHVM6/1.0"
 
@@ -2373,6 +2807,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
             self._json(code, payload)
+        elif path == "/api/v1/cycles" or path == "/api/v1/cycles/last":
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            try:
+                code, payload = handle_cycles_request(path, query)
+            except Exception as exc:
+                code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+            self._json(code, payload)
         elif path == "/api/v1/logs":
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
             try:
@@ -2398,6 +2839,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/logs?name=chargectl|writes&lines=N",
                         "GET /api/v1/energy",
                         "GET /api/v1/energy/minutes?minutes=N",
+                        "GET /api/v1/cycles?type=consumption|calibration&limit=N",
+                        "GET /api/v1/cycles/last?type=consumption|calibration&points=N",
                         "POST /api/v1/tallies/reset",
                     ],
                 },
@@ -2569,6 +3012,8 @@ def main() -> None:
         def _flush_and_exit(signum, _frame):
             try:
                 energy.flush_partial()
+                if cycles is not None:
+                    cycles.flush_partial()
             finally:
                 raise SystemExit(0)
 
@@ -2577,6 +3022,12 @@ def main() -> None:
     except Exception as exc:
         energy = None
         print(f"  energy metering disabled: {type(exc).__name__}: {exc}", flush=True)
+    global cycles
+    try:
+        cycles = CycleTracker()
+    except Exception as exc:
+        cycles = None
+        print(f"  cycle tracking disabled: {type(exc).__name__}: {exc}", flush=True)
     start_api()
     threading.Thread(target=discovery_thread, daemon=True).start()
     print("\033[2J\033[H\033[36;1mPOW-HVM6\033[0m\n\n  opening serial...", flush=True)
@@ -2614,6 +3065,13 @@ def main() -> None:
                                     float(regs[8]), float(regs[11]), float(regs[4]), float(regs[13]))
                     except Exception:
                         pass  # metering must never stop the poll loop
+                if cycles is not None:
+                    try:
+                        cycles.note(time.monotonic(), time.time(), regs[5] / 10.0, float(regs[7]), float(regs[8]),
+                                    float(regs[11]), float(regs[4]), float(regs[13]), float(regs[6]),
+                                    FeedTracker.grid_up(regs), regs[36])
+                    except Exception:
+                        pass  # cycle detection must never stop the poll loop
                 with api_lock:
                     feed.note(regs)
                 if events_engine is not None:
@@ -2667,6 +3125,11 @@ def main() -> None:
         if energy is not None:
             try:
                 energy.tick(time.time())
+            except Exception:
+                pass
+        if cycles is not None:
+            try:
+                cycles.tick(time.monotonic(), time.time())
             except Exception:
                 pass
         if now_mono - last_tally_save >= 60:

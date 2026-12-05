@@ -62,6 +62,14 @@ fun GraphScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         return
     }
 
+    // Graphs 2 and 3 come from stored cycles; refresh while this tab is on screen.
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        while (true) {
+            if (vm.appForeground) vm.refreshCycles()
+            kotlinx.coroutines.delay(15_000)
+        }
+    }
+
     LazyColumn(
         modifier = modifier.fillMaxSize(),
         contentPadding = PaddingValues(16.dp),
@@ -78,6 +86,24 @@ fun GraphScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
                 (span + " Touch or drag the chart for values; tap the line to clear.").trim(),
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+            )
+        }
+        item {
+            CycleGraphCard(
+                title = "Last full calibration",
+                emptyText = "No calibration yet. A full calibration cycle will show here once one has been run.",
+                last = vm.calibrationCycle,
+                error = vm.cyclesError,
+                isCalibration = true
+            )
+        }
+        item {
+            CycleGraphCard(
+                title = "Last battery use (consumption cycle)",
+                emptyText = "No battery use recorded yet. A cycle is logged when the house runs on the battery (grid loss, SBU output or battery discharge).",
+                last = vm.consumptionCycle,
+                error = vm.cyclesError,
+                isCalibration = false
             )
         }
     }

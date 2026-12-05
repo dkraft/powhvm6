@@ -348,6 +348,26 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- Battery cycles (graph 2 = last calibration, graph 3 = last consumption cycle) ----
+
+    var consumptionCycle by mutableStateOf<CycleLast?>(null)
+        private set
+    var calibrationCycle by mutableStateOf<CycleLast?>(null)
+        private set
+    var cyclesError by mutableStateOf<String?>(null)
+        private set
+
+    suspend fun refreshCycles() {
+        if (currentHost().isEmpty()) return
+        try {
+            consumptionCycle = onRoute { CyclesApi.last(it, "consumption") }
+            calibrationCycle = onRoute { CyclesApi.last(it, "calibration") }
+            cyclesError = null
+        } catch (e: Exception) {
+            cyclesError = msg(e)
+        }
+    }
+
     /** Poll the tracker list every 3 s while the Events tab is on screen. */
     fun startEventsPolling() {
         if (eventsJob?.isActive == true) return
