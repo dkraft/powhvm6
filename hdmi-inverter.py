@@ -25,13 +25,17 @@ is detected into "consumption" cycles with a one-minute series in
 ~/powhvm6-cycles.db (GET /api/v1/cycles, GET /api/v1/cycles/last?type=...).
 Calibration cycles are written by a battery calibration run (v1.18).
 
-Battery calibration (v1.18): the only code here that writes inverter settings
+Battery calibration (v1.20): the only code here that writes inverter settings
 on its own, and only after David starts a run in the app and confirms the
 dialog listing every write (POST /api/v1/calibration/start with a confirm
-token). It pauses chargectl, charges to 57.0 V, rests, discharges to 48.0 V,
-rests, recharges, then restores every setting and restarts chargectl. Any
-abort or script restart mid-run restores the settings. Deploying never starts
-a run. A coulomb-counted SoC (remaining Ah / capacity) is in /api/v1/now.
+token). It pauses chargectl, charges until the first BMS cuts out (or the
+current tails) at the configured peak, settles, draws a small nudge, waits for
+David to confirm balanced batteries (POST /api/v1/calibration/continue),
+records the rested top, discharges to the configured cutoff (or a BMS cutoff),
+charges a small nudge, rests, recharges, then restores every setting and
+restarts chargectl. Config: GET/POST /api/v1/calibration/config (not an
+inverter write). Any abort or script restart mid-run restores the settings.
+Deploying never starts a run. A coulomb-counted SoC (remaining Ah / capacity) is in /api/v1/now.
 """
 import collections
 import datetime
@@ -1719,8 +1723,7 @@ history_ext: deque = deque(maxlen=HISTORY_KEEP)   # (stamp, battery V, load W, P
 # small write per minute while a cycle runs, nothing otherwise).
 #
 # A "calibration" cycle is the same record with phases and rested voltages.
-# Nothing writes one yet (the calibration run itself is a later release);
-# GET /api/v1/cycles/last?type=calibration is empty until then.
+# A calibration run (v1.18+, Calibrator below) writes these through cal_begin/cal_sample/cal_update/cal_end.
 # ---------------------------------------------------------------------------
 CYCLES_DB = os.path.expanduser("~/powhvm6-cycles.db")
 CYCLE_DIS_A = 1.0               # discharge amps that count as battery use
@@ -1732,7 +1735,8 @@ CYCLE_MAX_GAP_S = 15.0          # integration gap limit (same as the energy mete
 CYCLE_KEEP_CONSUMPTION = 200
 CYCLE_KEEP_CALIBRATION = 50
 CYCLE_TYPES = ("consumption", "calibration")
-CYCLE_PHASES = ("charge", "rest_top", "discharge", "rest_bottom", "recharge")
+CYCLE_PHASES = ("charge", "rest_top", "nudge_top", "await_confirm", "measure_top", "discharge",
+                "nudge_bottom", "rest_bottom", "recharge")
 CYCLE_SERIES_DEFAULT = 360
 CYCLE_SERIES_MAX = 2000
 CYCLE_SUM_COLS = ("wh_in", "wh_out", "ah_in", "ah_out", "wh_load", "wh_pv")
@@ -2136,6 +2140,18 @@ class CycleTracker:
             out["note"] = d["note"]
             out["capacity_ah"] = _r(d.get("capacity_ah"), 2)
             out["capacity_wh"] = _r(d.get("capacity_wh"), 1)
+            # v1.20: how each end was found (from the phase records)
+            for end, name in (("top", "charge"), ("bottom", "discharge")):
+                p = next((x for x in phases if x.get("name") == name and x.get("end_by")), None)
+                out[end + "_end"] = p.get("end_by") if p else None
+                out[end + "_trigger"] = p.get("trigger") if p else None
+                out[end + "_cut_v"] = _r(p.get("cut_v"), 2) if p else None
+            nt = next((x for x in phases if x.get("name") == "nudge_top"), None)
+            nb = next((x for x in phases if x.get("name") == "nudge_bottom"), None)
+            st = next((x for x in phases if x.get("name") == "rest_top" and x.get("rested_v") is not None), None)
+            out["top_settled_v"] = _r(st.get("rested_v"), 3) if st else None
+            out["nudge_top_wh"] = _r(nt.get("wh_out"), 1) if nt else None
+            out["nudge_bottom_wh"] = _r(nb.get("wh_in"), 1) if nb else None
         return out
 
     def last(self, typ, points=CYCLE_SERIES_DEFAULT) -> dict:
@@ -2246,6 +2262,7 @@ class SocCounter:
         self.prev = None
         self.full_since = None
         self._saved = 0.0
+        self.hold_auto_sync = False    # True during a calibration run: the run decides when it's full
         self.load()
 
     def load(self) -> None:
@@ -2286,7 +2303,7 @@ class SocCounter:
                     net = ((self.prev[1] - self.prev[2]) + (chg_a - dis_a)) / 2.0
                     self.remaining_ah = max(0.0, min(self.capacity_ah, self.remaining_ah + net * dt / 3600.0))
             self.prev = (mono, chg_a, dis_a)
-            if volts >= SOC_FULL_V and dis_a < 1.0:
+            if volts >= SOC_FULL_V and dis_a < 1.0 and not self.hold_auto_sync:
                 if self.full_since is None:
                     self.full_since = mono
                 elif mono - self.full_since >= SOC_FULL_S and (self.remaining_ah is None or self.remaining_ah < self.capacity_ah - 1e-6):
@@ -2338,17 +2355,33 @@ soc_counter = None
 
 
 # ---------------------------------------------------------------------------
-# Battery calibration run (v1.18). WRITES INVERTER SETTINGS, but only after
+# Battery calibration run (v1.20). WRITES INVERTER SETTINGS, but only after
 # David starts a run from the app and confirms a dialog that lists every write
 # (POST /api/v1/calibration/start with the confirm token from /status).
 # Deploying or restarting this script never starts a run.
 #
-# Phases: charge (bulk = float = 57.0 V, AC 10 A, Solar + utility) until the
-# current tails to <= 4 A at >= 56.8 V; rest_top (Only solar, bulk/float/AC
-# back to normal) until the pack voltage is stable; discharge (To grid 48 V,
-# output SBU) down to 48.0 V under load; rest_bottom (Utility first, To grid
-# back) until stable; recharge (like charge); then every snapshotted setting is
-# restored and chargectl is restarted.
+# Phases (v1.20, David's order):
+#   charge        bulk = float = peak V (config, default 57.0), AC A (config),
+#                 Solar + utility, until the first BMS cuts out ("flap": the
+#                 charge current drops abruptly from >= 3 A to < 1 A, or the
+#                 pack swings > 0.8 V in 2 min going down, at >= 55 V) or the
+#                 normal tail (<= 4 A at >= peak - 0.2 V for 2 min).
+#   rest_top      Only solar, bulk/float/AC back to normal; settle at least
+#                 60 min (config), then until < 10 mV per 10 min (3 h cap).
+#   nudge_top     small draw: To grid lowered, output SBU, until ~50 Wh out
+#                 (config) or 45 min; lets a tripped BMS close again.
+#   await_confirm Utility first, To grid back. Holds with no writes until
+#                 David confirms in the app that the four batteries read
+#                 balanced (POST /api/v1/calibration/continue). "Rest again"
+#                 re-runs the settle; Cancel restores. No timeout but 96 h.
+#   measure_top   records the rested top V (2 min average once stable).
+#   discharge     To grid lowered, SBU, until the bottom cutoff V (config,
+#                 default 48.0) or a BMS cutoff on the battery.
+#   nudge_bottom  Utility first, To grid back, Solar + utility at AC 2 A until
+#                 ~50 Wh in or 45 min (brings back a BMS that cut out).
+#   rest_bottom   Only solar; same settle rule; measures capacity.
+#   recharge      like charge; then every snapshotted setting is restored and
+#                 chargectl is restarted.
 #
 # chargectl is paused by stopping its service (it is enabled, so a reboot
 # starts it again) and POST /api/v1/set is refused while a run is active.
@@ -2357,41 +2390,258 @@ soc_counter = None
 # read-back, retried once, and logged to powhvm6-writes.log.
 # ---------------------------------------------------------------------------
 CAL_STATE_FILE = os.path.expanduser("~/powhvm6-calibration.json")
-CAL_TOP_V = 57.0
-CAL_AC_A = 10
+CAL_CONFIG_FILE = os.path.expanduser("~/powhvm6-calibration-config.json")
+CAL_TOP_V = 57.0                 # default peak (config peak_v)
+CAL_AC_A = 10                    # default AC charge A (config ac_charge_a)
 CAL_TAIL_A = 4.0
-CAL_TAIL_V = 56.8
+CAL_TAIL_BELOW_PEAK_V = 0.2      # tail counts at >= peak - 0.2 V (56.8 V at the default)
 CAL_TAIL_HOLD_S = 120
 CAL_CHARGE_CAP_S = 30 * 3600
 CAL_NOT_CHARGING_S = 15 * 60
-CAL_REST_MIN_S = 30 * 60
 CAL_REST_CAP_S = 3 * 3600
 CAL_REST_WINDOW_MIN = 10
 CAL_REST_DV = 0.010
-CAL_FLOOR_V = 48.0
+CAL_FLOOR_V = 48.0               # default bottom cutoff (config cutoff_v)
 CAL_FLOOR_HOLD_S = 20
-CAL_TO_GRID_V = 48               # inverter's own backstop during the discharge
-CAL_ABORT_V = 47.0
+CAL_TO_GRID_MIN = 47             # To grid must stay >= low cutoff (46) + 1
+CAL_ABORT_MIN_V = 46.0           # abort floor = cutoff - 1.0, never below this
 CAL_ABORT_HOLD_S = 6
 CAL_BMS_V = 40.0                 # below this the pack has likely been disconnected
-CAL_OVER_V = 57.3
+CAL_OVER_MAX_V = 57.5            # over-voltage abort = peak + 0.3, never above this
 CAL_OVER_HOLD_S = 60
 CAL_GRID_LOSS_S = 10
 CAL_LINK_LOSS_S = 120
 CAL_MAX_S = 96 * 3600
 CAL_WRITE_GAP_S = 2.0
-CAL_MAX_WRITES = 40              # per run, not counting restore writes
+CAL_MAX_WRITES = 50              # per run, not counting restore writes (22 planned at the defaults)
 CAL_RESTORE_RETRY_S = 60
 CAL_RESTORE_MAX_TRIES = 30
 CAL_TOKEN_TTL_S = 600
+# top flap (first BMS cutting out while charging)
+CAL_FLAP_LOW_HOLD_S = 10         # current must stay low this long
+CAL_FLAP_DROP_WINDOW_S = 60      # ... and have been >= from_a within this long before it went low
+CAL_FLAP_FALL_V = 0.5            # a swing must include a fall of at least this much
+# nudges
+CAL_NUDGE_CAP_S = 45 * 60
+CAL_NUDGE_AC_A = 2
+CAL_NUDGE_GRACE_S = 60           # SBU / charger take a moment to switch
+# BMS reconnect check after the top nudge
+CAL_STEADY_WINDOW_S = 300
+CAL_STEADY_V = 0.3
+# bottom BMS cutoff on the battery
+CAL_BOT_DROP_V = 1.5
+CAL_BOT_DROP_S = 10
+CAL_BOT_LOAD_W = 100.0
+CAL_BOT_ZERO_A = 0.5
+CAL_BOT_ZERO_HOLD_S = 15
+CAL_BOT_GRACE_S = 60
+# measuring the rested top after Continue
+CAL_MEASURE_MIN_S = 120
+CAL_MEASURE_CAP_S = 60 * 60
+
 CAL_PHASES = CYCLE_PHASES
-CAL_PHASE_LABELS = {"charge": "Charging to top", "rest_top": "Resting at top", "discharge": "Discharging",
+CAL_PHASE_LABELS = {"charge": "Charging to top", "rest_top": "Settling at top", "nudge_top": "Small draw after top",
+                    "await_confirm": "Waiting for you: check battery volts", "measure_top": "Measuring rested top",
+                    "discharge": "Discharging", "nudge_bottom": "Small charge after bottom",
                     "rest_bottom": "Resting at bottom", "recharge": "Recharging", "restoring": "Restoring settings"}
 CAL_SNAPSHOT_KEYS = ("output_source_priority", "charger_source_priority", "max_ac_charge_current",
                      "bulk_charge_voltage", "float_charge_voltage", "back_to_grid_voltage")
 # Restore order: stop any battery discharge first; float before bulk so float <= bulk holds.
 CAL_RESTORE_ORDER = ("output_source_priority", "charger_source_priority", "float_charge_voltage",
                      "bulk_charge_voltage", "max_ac_charge_current", "back_to_grid_voltage")
+
+# Calibration config (saved on the Pi; saving it is not an inverter write).
+# key: (default, min, max, step or options, label, unit)
+CAL_CONFIG_SPEC = {
+    "peak_v": {"default": 57.0, "min": 54.0, "max": 57.2, "step": 0.1, "label": "Peak charge voltage", "unit": "V"},
+    "cutoff_v": {"default": 48.0, "min": 46.4, "max": 50.0, "step": 0.1, "label": "Bottom cutoff voltage", "unit": "V"},
+    "flap_from_a": {"default": 3.0, "min": 2.0, "max": 10.0, "step": 0.5, "label": "Flap: current was at least", "unit": "A"},
+    "flap_to_a": {"default": 1.0, "min": 0.2, "max": 2.0, "step": 0.1, "label": "Flap: current drops below", "unit": "A"},
+    "flap_swing_v": {"default": 0.8, "min": 0.3, "max": 2.0, "step": 0.1, "label": "Flap: voltage swing over", "unit": "V"},
+    "flap_swing_min": {"default": 2, "min": 1, "max": 5, "step": 1, "label": "Flap: swing window", "unit": "min"},
+    "flap_min_v": {"default": 55.0, "min": 53.0, "max": 57.0, "step": 0.1, "label": "Flap: only at or above", "unit": "V"},
+    "nudge_wh": {"default": 50, "min": 10, "max": 200, "step": 5, "label": "Nudge energy", "unit": "Wh"},
+    "settle_min": {"default": 60, "min": 30, "max": 180, "step": 5, "label": "Settle time (minimum)", "unit": "min"},
+    "ac_charge_a": {"default": 10, "options": [2, 10, 20], "label": "AC charge current", "unit": "A"},
+}
+
+
+def cal_config_defaults() -> dict:
+    return {k: v["default"] for k, v in CAL_CONFIG_SPEC.items()}
+
+
+def cal_config_validate(body, base=None) -> tuple:
+    """(config, errors). body is a partial dict merged over base."""
+    cfg = dict(base or cal_config_defaults())
+    errors = []
+    if not isinstance(body, dict):
+        return cfg, ["body must be a JSON object"]
+    for k, v in body.items():
+        spec = CAL_CONFIG_SPEC.get(k)
+        if spec is None:
+            errors.append(f"unknown key {k}")
+            continue
+        if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v):
+            errors.append(f"{k} must be a number")
+            continue
+        if "options" in spec:
+            if v not in spec["options"]:
+                errors.append(f"{k} must be one of {spec['options']}")
+                continue
+            cfg[k] = int(v)
+            continue
+        if not (spec["min"] - 1e-9 <= v <= spec["max"] + 1e-9):
+            errors.append(f"{spec['label']} must be {spec['min']:g}-{spec['max']:g} {spec['unit']}")
+            continue
+        step = spec["step"]
+        q = round(round(v / step) * step, 3)
+        if abs(q - v) > 1e-6:
+            errors.append(f"{spec['label']} must be in steps of {step:g} {spec['unit']}")
+            continue
+        cfg[k] = int(q) if float(step).is_integer() else q
+    if not errors:
+        if cfg["flap_to_a"] >= cfg["flap_from_a"]:
+            errors.append("flap: the 'drops below' current must be lower than the 'was at least' current")
+        if cfg["flap_min_v"] >= cfg["peak_v"]:
+            errors.append("flap: the minimum voltage must be below the peak charge voltage")
+        if cfg["cutoff_v"] + 4.0 > cfg["peak_v"]:
+            errors.append("bottom cutoff must be at least 4 V below the peak")
+    return cfg, errors
+
+
+def cal_derived(cfg) -> dict:
+    """Values computed from the config (shown in the app and the Start dialog)."""
+    return {"over_v": round(min(cfg["peak_v"] + 0.3, CAL_OVER_MAX_V), 2),
+            "abort_v": round(max(cfg["cutoff_v"] - 1.0, CAL_ABORT_MIN_V), 2),
+            "tail_v": round(cfg["peak_v"] - CAL_TAIL_BELOW_PEAK_V, 2),
+            "to_grid_v": max(CAL_TO_GRID_MIN, min(51, int(math.floor(cfg["cutoff_v"] + 1e-9))))}
+
+
+class CalConfig:
+    def __init__(self, path=None):
+        self.path = path or CAL_CONFIG_FILE
+        self.values = cal_config_defaults()
+        self.error = None
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+            cfg, errors = cal_config_validate({k: v for k, v in d.items() if k in CAL_CONFIG_SPEC})
+            if errors:
+                self.error = "saved config ignored: " + "; ".join(errors)
+            else:
+                self.values = cfg
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            self.error = f"can't read saved config: {exc}"
+
+    def get(self) -> dict:
+        return dict(self.values)
+
+    def update(self, body) -> tuple:
+        cfg, errors = cal_config_validate(body, self.values)
+        if errors:
+            return False, errors
+        tmp = self.path + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(cfg, f, indent=1)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, self.path)
+        except OSError as exc:
+            return False, [f"can't save: {exc}"]
+        self.values = cfg
+        self.error = None
+        return True, []
+
+    def payload(self, locked=False) -> dict:
+        return {"ok": True, "config": self.get(), "defaults": cal_config_defaults(), "spec": CAL_CONFIG_SPEC,
+                "derived": cal_derived(self.values), "locked": bool(locked), "error": self.error,
+                "note": "Saving this is not an inverter write; it only changes what the next run will do."}
+
+
+class TopFlapDetector:
+    """First BMS cutting out at the top while charging. feed(s) -> None or a dict describing the event.
+
+    Fires on either
+      * abrupt current drop: charge current < to_a for 10 s, having been >= from_a within the
+        60 s before it went low (a normal taper takes far longer), with the pack >= min_v; or
+      * voltage swing: over the swing window the pack spans > swing_v and falls >= 0.5 V from a
+        peak >= min_v (a charging pack doesn't fall unless a BMS is clicking)."""
+
+    def __init__(self, cfg):
+        self.from_a = float(cfg["flap_from_a"])
+        self.to_a = float(cfg["flap_to_a"])
+        self.swing_v = float(cfg["flap_swing_v"])
+        self.window_s = float(cfg["flap_swing_min"]) * 60.0
+        self.min_v = float(cfg["flap_min_v"])
+        self.hist = collections.deque()
+        self.last_hi = None
+        self.low_since = None
+        self.low_from_hi = None
+
+    def feed(self, s):
+        m, v, a = s["mono"], s["v"], s["chg"]
+        self.hist.append((m, v, a))
+        while self.hist and m - self.hist[0][0] > self.window_s:
+            self.hist.popleft()
+        vmax = max(x[1] for x in self.hist)
+        if a >= self.from_a:
+            self.last_hi = m
+        if a < self.to_a:
+            if self.low_since is None:
+                self.low_since = m
+                self.low_from_hi = self.last_hi
+        else:
+            self.low_since = None
+        if (self.low_since is not None and m - self.low_since >= CAL_FLAP_LOW_HOLD_S
+                and self.low_from_hi is not None and self.low_since - self.low_from_hi <= CAL_FLAP_DROP_WINDOW_S
+                and vmax >= self.min_v):
+            return {"trigger": "current_drop", "cut_v": round(vmax, 2), "v": v, "a": a,
+                    "text": f"charge current fell to {a:.1f} A (BMS cutoff) near {vmax:.1f} V"}
+        if len(self.hist) >= 3:
+            vmin = min(x[1] for x in self.hist)
+            run_max, fall = -1e9, 0.0
+            for _, hv, _ in self.hist:
+                run_max = max(run_max, hv)
+                fall = max(fall, run_max - hv)
+            if vmax - vmin > self.swing_v and fall >= CAL_FLAP_FALL_V and vmax >= self.min_v:
+                return {"trigger": "voltage_swing", "cut_v": round(vmax, 2), "v": v, "a": a,
+                        "text": f"pack swung {vmin:.1f}-{vmax:.1f} V (BMS clicking)"}
+        return None
+
+
+class BottomCutoffDetector:
+    """A BMS cutting out at the bottom while the house runs on the battery (output SBU).
+    feed(s, phase_age_s) -> None or a dict."""
+
+    def __init__(self):
+        self.hist = collections.deque()
+        self.zero_since = None
+
+    def feed(self, s, age_s):
+        m, v, dis = s["mono"], s["v"], s["dis"]
+        self.hist.append((m, v, dis))
+        while self.hist and m - self.hist[0][0] > CAL_BOT_DROP_S:
+            self.hist.popleft()
+        if s.get("out_mode") != 2 or age_s < CAL_BOT_GRACE_S:
+            self.zero_since = None
+            return None
+        hi = max(self.hist, key=lambda x: x[1])
+        if hi[1] - v > CAL_BOT_DROP_V and dis <= hi[2] + 5.0:
+            return {"trigger": "voltage_drop", "cut_v": round(hi[1], 2), "v": v,
+                    "text": f"pack dropped {hi[1]:.1f} -> {v:.1f} V within {CAL_BOT_DROP_S} s"}
+        load_left = s["load_w"] > CAL_BOT_LOAD_W and s.get("pv_w", 0.0) < s["load_w"] - CAL_BOT_LOAD_W
+        if dis < CAL_BOT_ZERO_A and load_left:
+            if self.zero_since is None:
+                self.zero_since = m
+            if m - self.zero_since >= CAL_BOT_ZERO_HOLD_S:
+                return {"trigger": "battery_left_output", "cut_v": round(v, 2), "v": v,
+                        "text": f"battery stopped carrying the {s['load_w']:.0f} W load at {v:.1f} V"}
+        else:
+            self.zero_since = None
+        return None
 
 
 def systemctl_chargectl(action: str) -> bool:
@@ -2407,12 +2657,14 @@ def systemctl_chargectl(action: str) -> bool:
 
 class Calibrator:
     def __init__(self, state_path=None, read_setting=None, service=None, cycles_store=None, soc=None,
-                 clock=None, sleep=None, monotonic=None):
+                 clock=None, sleep=None, monotonic=None, config=None):
         self.state_path = state_path or CAL_STATE_FILE
         self.read = read_setting or (lambda key: setting_current(SETTINGS_BY_KEY[key]))
         self.service = service or systemctl_chargectl
         self.cycles = cycles_store
         self.soc = soc
+        self.config = config if config is not None else CalConfig(os.path.join(os.path.dirname(self.state_path),
+                                                                                 os.path.basename(CAL_CONFIG_FILE)))
         self.clock = clock or time.time
         self.sleep = sleep or time.sleep
         self.mono = monotonic or time.monotonic
@@ -2421,14 +2673,20 @@ class Calibrator:
         self.last_run = None           # summary of the previous run
         self.pending_start = None      # token accepted by the API, picked up by the poll thread
         self.pending_cancel = False
+        self.pending_continue = None   # "discharge" | "rest_again"
         self.latest = None
         self.last_sample_mono = self.mono()
         self.last_write_mono = 0.0
         self.message = None
         self._token = None
         self._token_t = 0.0
+        self._ctoken = None
+        self._ctoken_t = 0.0
         self._t = {}                   # condition timers (mono when a condition began)
         self._rest = None              # minute averages during a rest
+        self._det = None               # phase detector
+        self._steady = collections.deque()
+        self._prev = None
         self._load()
 
     # -- persistence -----------------------------------------------------
@@ -2467,6 +2725,9 @@ class Calibrator:
         except OSError as exc:
             self.message = f"can't save calibration state: {exc}"
 
+    def _cfg(self) -> dict:
+        return (self.run or {}).get("cfg") or self.config.get()
+
     # -- public (API thread) ---------------------------------------------
     @property
     def active(self) -> bool:
@@ -2480,6 +2741,14 @@ class Calibrator:
             if self._token is None or now - self._token_t > CAL_TOKEN_TTL_S / 2:
                 self._token, self._token_t = secrets.token_hex(8), now
             return self._token
+
+    def continue_token(self) -> str:
+        import secrets
+        with self._lock:
+            now = self.clock()
+            if self._ctoken is None or now - self._ctoken_t > CAL_TOKEN_TTL_S / 2:
+                self._ctoken, self._ctoken_t = secrets.token_hex(8), now
+            return self._ctoken
 
     def request_start(self, token) -> tuple:
         """(http code, payload). The poll thread does the actual start."""
@@ -2496,6 +2765,20 @@ class Calibrator:
             self._token = None           # one use
             return 202, {"ok": True, "message": "calibration starting"}
 
+    def request_continue(self, token, action="discharge") -> tuple:
+        with self._lock:
+            if self.run is None or self.run["phase"] != "await_confirm":
+                return 409, {"ok": False, "message": "the run is not waiting for you"}
+            if action not in ("discharge", "rest_again"):
+                return 400, {"ok": False, "message": 'action must be "discharge" or "rest_again"'}
+            fresh = self._ctoken is not None and self.clock() - self._ctoken_t <= CAL_TOKEN_TTL_S
+            if not isinstance(token, str) or not fresh or token != self._ctoken:
+                return 403, {"ok": False, "message": "confirm token missing or expired; reopen the dialog"}
+            self._ctoken = None          # one use
+            self.pending_continue = action
+            return 202, {"ok": True, "message": "continuing to the discharge" if action == "discharge"
+                         else "resting again"}
+
     def request_cancel(self) -> tuple:
         with self._lock:
             if self.pending_start and self.run is None:
@@ -2508,17 +2791,33 @@ class Calibrator:
             self.pending_cancel = True
             return 202, {"ok": True, "message": "cancelling; settings are being restored"}
 
+    def config_request(self, method, body) -> tuple:
+        with self._lock:
+            if method == "GET":
+                return 200, self.config.payload(locked=self.run is not None or bool(self.pending_start))
+            if self.run is not None or self.pending_start:
+                return 409, {"ok": False, "message": "calibration config is locked while a run is active"}
+            ok, errors = self.config.update(body)
+            if not ok:
+                return 400, {"ok": False, "message": "; ".join(errors), "errors": errors}
+            self._token = None           # the plan changed: the Start dialog must be reopened
+            out = self.config.payload(locked=False)
+            out["message"] = "calibration config saved (no inverter write)"
+            return 200, out
+
     def preconditions(self) -> list:
         s = self.latest
         problems = []
         if s is None or self.mono() - s["mono"] > 15:
             return ["no recent inverter reading"]
+        cfg = self._cfg()
         if not s["grid"]:
             problems.append("grid is down")
         if s["fault"]:
             problems.append(f"inverter fault {s['fault']}")
-        if not (CAL_FLOOR_V + 0.5 <= s["v"] <= 56.0):
-            problems.append(f"pack at {s['v']:.1f} V (needs {CAL_FLOOR_V + 0.5:.1f}-56.0 V)")
+        hi = min(56.0, cfg["peak_v"] - 0.5)
+        if not (cfg["cutoff_v"] + 0.5 <= s["v"] <= hi):
+            problems.append(f"pack at {s['v']:.1f} V (needs {cfg['cutoff_v'] + 0.5:.1f}-{hi:.1f} V)")
         if s["out_mode"] != 0:
             problems.append("output priority must be Utility first")
         for k in CAL_SNAPSHOT_KEYS:
@@ -2531,23 +2830,39 @@ class Calibrator:
         return {k: self.read(k) for k in CAL_SNAPSHOT_KEYS}
 
     @staticmethod
-    def _phase_writes(phase, snap) -> list:
+    def _bulk_float(bulk, flt, cur_bulk):
+        """Bulk/float writes in a safe order (float <= bulk at every step)."""
+        if cur_bulk is not None and bulk < cur_bulk:
+            return [("float_charge_voltage", flt), ("bulk_charge_voltage", bulk)]
+        return [("bulk_charge_voltage", bulk), ("float_charge_voltage", flt)]
+
+    @classmethod
+    def _phase_writes(cls, phase, snap, cfg=None, cur=None) -> list:
+        cfg = cfg or cal_config_defaults()
+        cur = cur or snap
+        der = cal_derived(cfg)
+        to_grid = der["to_grid_v"]
         if phase in ("charge", "recharge"):
-            return [("output_source_priority", 0), ("max_ac_charge_current", CAL_AC_A),
-                    ("bulk_charge_voltage", CAL_TOP_V), ("float_charge_voltage", CAL_TOP_V),
-                    ("charger_source_priority", 1)]
+            return ([("output_source_priority", 0), ("max_ac_charge_current", cfg["ac_charge_a"])]
+                    + cls._bulk_float(cfg["peak_v"], cfg["peak_v"], cur.get("bulk_charge_voltage"))
+                    + [("charger_source_priority", 1)])
         if phase == "rest_top":
-            return [("charger_source_priority", 2), ("float_charge_voltage", snap["float_charge_voltage"]),
-                    ("bulk_charge_voltage", snap["bulk_charge_voltage"]),
-                    ("max_ac_charge_current", snap["max_ac_charge_current"])]
-        if phase == "discharge":
+            return ([("charger_source_priority", 2)]
+                    + cls._bulk_float(snap["bulk_charge_voltage"], snap["float_charge_voltage"], cur.get("bulk_charge_voltage"))
+                    + [("max_ac_charge_current", snap["max_ac_charge_current"])])
+        if phase in ("nudge_top", "discharge"):
             w = [("charger_source_priority", 2)]
-            if snap["back_to_grid_voltage"] is not None and snap["back_to_grid_voltage"] > CAL_TO_GRID_V:
-                w.append(("back_to_grid_voltage", CAL_TO_GRID_V))
+            if snap["back_to_grid_voltage"] is not None and snap["back_to_grid_voltage"] > to_grid:
+                w.append(("back_to_grid_voltage", to_grid))
             w.append(("output_source_priority", 2))
             return w
-        if phase == "rest_bottom":
+        if phase in ("await_confirm", "measure_top"):
             return [("output_source_priority", 0), ("back_to_grid_voltage", snap["back_to_grid_voltage"])]
+        if phase == "nudge_bottom":
+            return [("output_source_priority", 0), ("back_to_grid_voltage", snap["back_to_grid_voltage"]),
+                    ("max_ac_charge_current", CAL_NUDGE_AC_A), ("charger_source_priority", 1)]
+        if phase == "rest_bottom":
+            return [("charger_source_priority", 2)]
         return []
 
     @staticmethod
@@ -2559,19 +2874,37 @@ class Calibrator:
             return str(s["validation"]["options"].get(int(value), value)).split(" (")[0]
         return f"{value:g} {s.get('unit', '')}".strip()
 
-    def plan(self, snap=None) -> dict:
+    def plan(self, snap=None, cfg=None) -> dict:
         snap = snap or self._snap_now()
+        cfg = cfg or self._cfg()
+        der = cal_derived(cfg)
         cur = dict(snap)
         phases = []
-        until = {"charge": f"charge current <= {CAL_TAIL_A:g} A at >= {CAL_TAIL_V:g} V for 2 min (cap 30 h)",
-                 "rest_top": "at least 30 min, then until the pack changes < 10 mV over 10 min (cap 3 h); sets SoC to 100%",
-                 "discharge": f"pack <= {CAL_FLOOR_V:g} V under load (house runs on the battery)",
-                 "rest_bottom": "same rest rule; measures capacity from top to floor",
-                 "recharge": f"charge current <= {CAL_TAIL_A:g} A at >= {CAL_TAIL_V:g} V for 2 min (cap 30 h)"}
+        tail = f"charge current <= {CAL_TAIL_A:g} A at >= {der['tail_v']:g} V for 2 min (cap 30 h)"
+        flap = (f"the first BMS cuts out: current drops from >= {cfg['flap_from_a']:g} A to < {cfg['flap_to_a']:g} A "
+                f"within a minute, or the pack swings > {cfg['flap_swing_v']:g} V in {cfg['flap_swing_min']} min, "
+                f"at >= {cfg['flap_min_v']:g} V")
+        settle = (f"at least {cfg['settle_min']} min, then until the pack changes < 10 mV over 10 min "
+                  f"(cap {max(CAL_REST_CAP_S, cfg['settle_min'] * 60 + 3600) // 3600} h)")
+        until = {"charge": f"{flap}; or {tail}. The cutoff counts as 100% SoC",
+                 "rest_top": settle,
+                 "nudge_top": f"about {cfg['nudge_wh']} Wh drawn from the battery (cap 45 min; with a small load it "
+                              f"moves on at 45 min and notes it), so a tripped BMS closes again",
+                 "await_confirm": "you check that the four batteries read balanced and tap Continue (or Rest again, "
+                                  "or Cancel). No writes while it waits; no timeout except the 96 h run cap",
+                 "measure_top": "records the rested top voltage: a 2 min average once the pack has held < 10 mV "
+                                "over 10 min (waits up to 60 min for that)",
+                 "discharge": f"pack <= {cfg['cutoff_v']:g} V under load (house runs on the battery), or a BMS cuts "
+                              f"out on the battery (pack drops > {CAL_BOT_DROP_V:g} V in {CAL_BOT_DROP_S} s, or the "
+                              f"battery stops carrying the load)",
+                 "nudge_bottom": f"about {cfg['nudge_wh']} Wh charged in at AC {CAL_NUDGE_AC_A} A (cap 45 min), "
+                                 f"so a BMS that cut out reconnects",
+                 "rest_bottom": settle + "; measures capacity from the top cutoff to the bottom",
+                 "recharge": f"{flap}; or {tail}"}
         for ph in CAL_PHASES:
             steps = []
-            for k, v in self._phase_writes(ph, snap):
-                if cur.get(k) is not None and abs(cur[k] - v) < 1e-6:
+            for k, v in self._phase_writes(ph, snap, cfg, cur):
+                if v is None or (cur.get(k) is not None and abs(cur[k] - v) < 1e-6):
                     continue
                 steps.append({"key": k, "label": SETTINGS_BY_KEY[k]["label"], "from": cur.get(k), "to": v,
                               "text": f"{SETTINGS_BY_KEY[k]['label']}: {self._label(k, cur.get(k))} -> {self._label(k, v)}"})
@@ -2582,10 +2915,16 @@ class Calibrator:
             if cur.get(k) is not None and snap.get(k) is not None and abs(cur[k] - snap[k]) > 1e-6:
                 restore.append({"key": k, "label": SETTINGS_BY_KEY[k]["label"], "from": cur[k], "to": snap[k],
                                 "text": f"{SETTINGS_BY_KEY[k]['label']}: {self._label(k, cur[k])} -> {self._label(k, snap[k])}"})
-        return {"snapshot": snap, "phases": phases, "restore": restore,
+        n_writes = sum(len(p["writes"]) for p in phases)
+        cfg_lines = [f"{CAL_CONFIG_SPEC[k]['label']}: {cfg[k]:g} {CAL_CONFIG_SPEC[k]['unit']}" for k in CAL_CONFIG_SPEC]
+        return {"snapshot": snap, "config": cfg, "derived": der, "config_lines": cfg_lines,
+                "phases": phases, "restore": restore, "write_count": n_writes, "restore_count": len(restore),
+                "max_writes": CAL_MAX_WRITES,
                 "chargectl": "paused (service stopped) at the start, restarted at the end or on any abort",
-                "aborts": [f"pack <= {CAL_ABORT_V:g} V under load", "inverter fault, or pack reads < 40 V (BMS trip)",
-                           f"pack >= {CAL_OVER_V:g} V for 1 min", "grid loss during charge, rests or recharge",
+                "aborts": [f"pack <= {der['abort_v']:g} V under load",
+                           "inverter fault, or pack reads < 40 V outside the discharge and the small charge after it",
+                           f"pack >= {der['over_v']:g} V for 1 min",
+                           "grid loss while charging, settling, waiting or resting",
                            "inverter link lost for 2 min", "Cancel in the app", "96 h total"],
                 "abort_action": "restore every setting above (output first), restart chargectl, record the reason",
                 "never": "equalize is never written; bulk/float change only inside a run"}
@@ -2642,17 +2981,21 @@ class Calibrator:
             return
         wall = self.clock()
         snap = self._snap_now()
+        cfg = self.config.get()
         was_active = bool(self.service("is-active"))
         cid = self.cycles.cal_begin(wall, s["v"]) if self.cycles is not None else None
         if self.cycles is not None:
             self.cycles.suppress = True
         self.run = {"id": cid, "started": wall, "phase": "charge", "status": "running", "reason": None,
-                    "snapshot": snap, "chargectl_was_active": was_active, "chargectl_paused": False,
+                    "snapshot": snap, "cfg": cfg, "chargectl_was_active": was_active, "chargectl_paused": False,
                     "phases": [], "writes": 0, "write_log": [], "rest_top_v": None, "rest_bottom_v": None,
-                    "capacity_ah": None, "capacity_wh": None, "last_wall": wall,
+                    "capacity_ah": None, "capacity_wh": None, "last_wall": wall, "top": None, "bottom": None,
+                    "nudged_top": False, "reconnect": None,
                     "restore_tries": 0, "restore_next": 0.0, "restore_failed": []}
         self._t, self._rest = {}, None
         self._save()                                  # snapshot is on disk before anything changes
+        if self.soc is not None:
+            self.soc.hold_auto_sync = True
         if was_active:
             self.service("stop")
             self.run["chargectl_paused"] = True
@@ -2660,17 +3003,30 @@ class Calibrator:
         self.message = None
         self._open_phase("charge", s, writer)
 
-    def _open_phase(self, phase, s, writer) -> None:
+    def _open_phase(self, phase, s, writer, keep_rest=False) -> None:
         run = self.run
         run["phase"] = phase
         run["phases"].append({"name": phase, "start": self.clock(), "end": None, "v_start": s["v"], "v_end": None,
                               "ah_in": 0.0, "ah_out": 0.0, "wh_in": 0.0, "wh_out": 0.0, "rested_v": None, "note": None})
-        self._t, self._rest = {}, None
+        self._t = {}
+        if not keep_rest:
+            self._rest = None
+        self._det = TopFlapDetector(run["cfg"]) if phase in ("charge", "recharge") else \
+            BottomCutoffDetector() if phase == "discharge" else None
+        if phase == "nudge_top":
+            self._draw = {"n": 0, "drops": 0, "low": False, "min_a": None, "max_a": None}
+        if phase == "await_confirm":
+            self._steady = collections.deque()
         self._prev = None
         self._save()
         self._sync_cycle()
-        if not self._apply(self._phase_writes(phase, run["snapshot"]), writer):
+        cur = {k: self.read(k) for k in CAL_SNAPSHOT_KEYS}
+        if not self._apply(self._phase_writes(phase, run["snapshot"], run["cfg"], cur), writer):
             self._abort(f"a {phase} setting didn't take (write or read-back failed twice)", writer)
+
+    def _next(self, phase, s, writer, keep_rest=False) -> None:
+        self._close_phase(self.clock())
+        self._open_phase(phase, s, writer, keep_rest)
 
     def _close_phase(self, wall) -> None:
         if self.run and self.run["phases"] and self.run["phases"][-1]["end"] is None:
@@ -2691,7 +3047,7 @@ class Calibrator:
         run = self.run
         run["last_wall"] = s["wall"]
         ph = run["phases"][-1] if run["phases"] else None
-        prev = getattr(self, "_prev", None)
+        prev = self._prev
         if ph is not None and prev is not None:
             dt = s["mono"] - prev["mono"]
             if 0 < dt <= CYCLE_MAX_GAP_S:
@@ -2704,53 +3060,75 @@ class Calibrator:
             self.cycles.cal_sample((s["mono"], s["wall"], s["v"], s["chg"], s["dis"], s["load_w"], s["pv_w"],
                                     s["pct"], s["soc"]), run["phase"])
 
+    def _phase_age(self) -> float:
+        ph = self.run["phases"][-1] if self.run and self.run["phases"] else None
+        return self.clock() - ph["start"] if ph else 0.0
+
     def _abort_reason(self, s):
         run, mono, ph = self.run, s["mono"], self.run["phase"]
+        der = cal_derived(run["cfg"])
         if self.clock() - run["started"] > CAL_MAX_S:
             return "96 h limit reached"
-        if s["v"] < CAL_BMS_V:
-            return f"pack reads {s['v']:.1f} V (BMS trip or disconnect?)"
         if s["fault"]:
             return f"inverter fault {s['fault']}"
-        if self._timer("abort_v", s["v"] <= CAL_ABORT_V, mono) >= CAL_ABORT_HOLD_S:
-            return f"pack fell to {s['v']:.1f} V"
-        if self._timer("over_v", s["v"] >= CAL_OVER_V, mono) >= CAL_OVER_HOLD_S:
+        # At the bottom a BMS cutting out is the end of the discharge, and the small charge after
+        # it is what reconnects it: no low-voltage aborts in those two phases.
+        if ph not in ("discharge", "nudge_bottom"):
+            if s["v"] < CAL_BMS_V:
+                return f"pack reads {s['v']:.1f} V (BMS trip or disconnect?)"
+        if ph != "nudge_bottom":
+            if self._timer("abort_v", s["v"] <= der["abort_v"], mono) >= CAL_ABORT_HOLD_S:
+                return f"pack fell to {s['v']:.1f} V"
+        if self._timer("over_v", s["v"] >= der["over_v"], mono) >= CAL_OVER_HOLD_S:
             return f"pack reached {s['v']:.1f} V"
-        if ph != "discharge" and self._timer("grid", not s["grid"], mono) >= CAL_GRID_LOSS_S:
-            return f"grid lost during {ph.replace('_', ' ')}"
+        if ph not in ("discharge", "nudge_top") and self._timer("grid", not s["grid"], mono) >= CAL_GRID_LOSS_S:
+            return f"grid lost during {CAL_PHASE_LABELS.get(ph, ph).lower()}"
         return None
 
-    def _tail(self, s, writer, done) -> None:
+    def _top_check(self, s, writer, done) -> None:
+        """Charge / recharge: ends at the first BMS flap or the normal tail."""
         mono = s["mono"]
         ph = self.run["phases"][-1]
-        if self._timer("tail", s["chg"] <= CAL_TAIL_A and s["v"] >= CAL_TAIL_V, mono) >= CAL_TAIL_HOLD_S:
-            done()
+        der = cal_derived(self.run["cfg"])
+        ev = self._det.feed(s) if self._det is not None else None
+        if ev is not None:
+            ph.update(end_by="bms_cutoff", trigger=ev["trigger"], cut_v=ev["cut_v"], note=ev["text"])
+            done(ev["cut_v"])
             return
-        if self._timer("nochg", s["chg"] < 1.0 and s["v"] < CAL_TAIL_V - 0.8, mono) >= CAL_NOT_CHARGING_S:
+        if self._timer("tail", s["chg"] <= CAL_TAIL_A and s["v"] >= der["tail_v"], mono) >= CAL_TAIL_HOLD_S:
+            ph.update(end_by="tail", trigger="tail", cut_v=round(s["v"], 2),
+                      note=f"current tailed to {s['chg']:.1f} A at {s['v']:.1f} V")
+            done(round(s["v"], 2))
+            return
+        if self._timer("nochg", s["chg"] < 1.0 and s["v"] < der["tail_v"] - 0.8, mono) >= CAL_NOT_CHARGING_S:
             self._abort("the charger isn't charging", writer)
             return
         if self.clock() - ph["start"] > CAL_CHARGE_CAP_S:
             self._abort(f"{ph['name']} took longer than 30 h", writer)
 
     def _phase_charge(self, s, writer) -> None:
-        def done():
-            self._close_phase(self.clock())
-            self._open_phase("rest_top", s, writer)
-        self._tail(s, writer, done)
+        def done(cut_v):
+            ph = self.run["phases"][-1]
+            self.run["top"] = {"end_by": ph["end_by"], "trigger": ph["trigger"], "cut_v": cut_v,
+                               "cut_epoch": self.clock(), "text": ph["note"], "settled_v": None,
+                               "nudge_wh": None, "nudge_note": None, "rested_v": None}
+            if self.soc is not None:
+                self.soc.sync_full(self.clock(), f"calibration top ({ph['end_by']})")
+            self._next("rest_top", s, writer)
+        self._top_check(s, writer, done)
 
     def _phase_recharge(self, s, writer) -> None:
-        def done():
+        def done(cut_v):
             self._close_phase(self.clock())
             if self.soc is not None:
                 self.soc.sync_full(self.clock(), "calibration recharge")
             self.run["status"] = "done"
             self.run["reason"] = None
             self._begin_restore(writer)
-        self._tail(s, writer, done)
+        self._top_check(s, writer, done)
 
-    def _rest_step(self, s):
-        """Returns rested V once the rest rule is met, else None."""
-        ph = self.run["phases"][-1]
+    def _minutes(self, s) -> list:
+        """Minute averages of pack V since the rest began (kept across await -> measure)."""
         minute = int(s["wall"] // 60)
         r = self._rest
         if r is None:
@@ -2758,17 +3136,31 @@ class Calibrator:
         if minute != r["minute"]:
             if r["n"]:
                 r["avgs"].append(r["sum"] / r["n"])
+                r["avgs"] = r["avgs"][-240:]
             r.update(minute=minute, sum=0.0, n=0)
         r["sum"] += s["v"]
         r["n"] += 1
+        return r["avgs"]
+
+    @staticmethod
+    def _stable(avgs):
+        if len(avgs) <= CAL_REST_WINDOW_MIN:
+            return False, None
+        dv = abs(avgs[-1] - avgs[-1 - CAL_REST_WINDOW_MIN])
+        return dv < CAL_REST_DV, round(dv * 1000.0, 1)
+
+    def _rest_step(self, s):
+        """Returns the settled V once the rest rule is met, else None."""
+        ph = self.run["phases"][-1]
+        cfg = self.run["cfg"]
+        avgs = self._minutes(s)
         elapsed = self.clock() - ph["start"]
-        avgs = r["avgs"]
-        stable = len(avgs) > CAL_REST_WINDOW_MIN and abs(avgs[-1] - avgs[-1 - CAL_REST_WINDOW_MIN]) < CAL_REST_DV
-        ph["dv_10min_mv"] = round(abs(avgs[-1] - avgs[-1 - CAL_REST_WINDOW_MIN]) * 1000.0, 1) \
-            if len(avgs) > CAL_REST_WINDOW_MIN else None
-        if (elapsed >= CAL_REST_MIN_S and stable) or elapsed >= CAL_REST_CAP_S:
+        stable, dv = self._stable(avgs)
+        ph["dv_10min_mv"] = dv
+        cap = max(CAL_REST_CAP_S, cfg["settle_min"] * 60 + 3600)
+        if (elapsed >= cfg["settle_min"] * 60 and stable) or elapsed >= cap:
             last = avgs[-CAL_REST_WINDOW_MIN:] or [s["v"]]
-            ph["note"] = "stable" if stable else "3 h cap"
+            ph["note"] = "stable" if stable else f"{cap // 3600} h cap"
             return sum(last) / len(last)
         return None
 
@@ -2778,38 +3170,158 @@ class Calibrator:
             return
         run = self.run
         run["phases"][-1]["rested_v"] = round(v, 3)
-        run["rest_top_v"] = round(v, 3)
-        if self.soc is not None:
-            self.soc.sync_full(self.clock(), "calibration top rest")
-        self._close_phase(self.clock())
-        self._open_phase("discharge", s, writer)
+        if run.get("top") is not None:
+            run["top"]["settled_v"] = round(v, 3)
+        if run.get("nudged_top"):
+            self._next("await_confirm", s, writer)      # "Rest again": straight back to the pause
+        else:
+            self._next("nudge_top", s, writer)
 
-    def _phase_discharge(self, s, writer) -> None:
-        mono = s["mono"]
-        floor = self._timer("floor", s["v"] <= CAL_FLOOR_V, mono) >= CAL_FLOOR_HOLD_S
-        # SBU hands the load back to utility at To grid; that is the floor too.
-        handed_back = self._timer("handback", s["dis"] < 1.0 and s["v"] <= CAL_FLOOR_V + 0.5, mono) >= 300
-        if not (floor or handed_back):
-            return
+    def _phase_nudge_top(self, s, writer) -> None:
         run = self.run
         ph = run["phases"][-1]
-        ph["note"] = "floor reached" if floor else "inverter returned the load to utility"
-        run["capacity_ah"] = round(ph["ah_out"] - ph["ah_in"], 2)
-        run["capacity_wh"] = round(ph["wh_out"] - ph["wh_in"], 1)
-        self._close_phase(self.clock())
-        self._open_phase("rest_bottom", s, writer)
+        cfg = run["cfg"]
+        age = self._phase_age()
+        d = self._draw
+        if age >= CAL_NUDGE_GRACE_S and s["out_mode"] == 2:
+            # Is the battery current smooth? A BMS still clicking shows as dropouts to ~0 A under load.
+            d["n"] += 1
+            d["min_a"] = s["dis"] if d["min_a"] is None else min(d["min_a"], s["dis"])
+            d["max_a"] = s["dis"] if d["max_a"] is None else max(d["max_a"], s["dis"])
+            low = s["dis"] < CAL_BOT_ZERO_A and s["load_w"] > CAL_BOT_LOAD_W
+            if low and not d["low"]:
+                d["drops"] += 1
+            d["low"] = low
+        got = ph["wh_out"]
+        if got < cfg["nudge_wh"] and age < CAL_NUDGE_CAP_S:
+            return
+        if got < cfg["nudge_wh"]:
+            ph["note"] = f"only {got:.0f} Wh in 45 min (load too small); moved on"
+        else:
+            ph["note"] = f"{got:.0f} Wh drawn"
+        smooth = d["n"] > 0 and d["drops"] == 0
+        run["reconnect"] = {"draw_smooth": smooth, "draw_dropouts": d["drops"],
+                            "draw_a_min": None if d["min_a"] is None else round(d["min_a"], 1),
+                            "draw_a_max": None if d["max_a"] is None else round(d["max_a"], 1),
+                            "v_range_5min": None, "steady": None, "checked": False,
+                            "text": "Checking the pack (5 min)…"}
+        if run.get("top") is not None:
+            run["top"]["nudge_wh"] = round(got, 1)
+            run["top"]["nudge_note"] = ph["note"]
+        run["nudged_top"] = True
+        self._next("await_confirm", s, writer)
+
+    def _phase_await_confirm(self, s, writer) -> None:
+        run = self.run
+        self._minutes(s)
+        # BMS reconnect check: pack steady (< 0.3 V span over 5 min) after a smooth draw.
+        q = self._steady
+        q.append((s["mono"], s["v"]))
+        while q and s["mono"] - q[0][0] > CAL_STEADY_WINDOW_S:
+            q.popleft()
+        rc = run.get("reconnect") or {}
+        if q and q[-1][0] - q[0][0] >= CAL_STEADY_WINDOW_S - 5:
+            span = max(v for _, v in q) - min(v for _, v in q)
+            steady = span <= CAL_STEADY_V
+            rc.update(v_range_5min=round(span, 2), steady=steady, checked=True)
+            if steady and rc.get("draw_smooth", True):
+                rc["text"] = "Pack steady, BMS reconnected"
+            elif steady:
+                rc["text"] = (f"Pack steady now, but the draw current dropped out {rc.get('draw_dropouts', 0)}x; "
+                              "check meters")
+            else:
+                rc["text"] = f"Still unsteady ({span:.2f} V swing in 5 min), check meters"
+            run["reconnect"] = rc
+        action = self.pending_continue
+        if action is None:
+            return
+        self.pending_continue = None
+        if action == "rest_again":
+            self._next("rest_top", s, writer)
+        else:
+            run["confirmed_epoch"] = self.clock()
+            self._next("measure_top", s, writer, keep_rest=True)
+
+    def _phase_measure_top(self, s, writer) -> None:
+        run = self.run
+        ph = run["phases"][-1]
+        avgs = self._minutes(s)
+        age = self._phase_age()
+        if age < CAL_MEASURE_MIN_S:
+            return
+        stable, dv = self._stable(avgs)
+        ph["dv_10min_mv"] = dv
+        if not stable and age < CAL_MEASURE_CAP_S:
+            return
+        last = avgs[-2:] or [s["v"]]
+        v = sum(last) / len(last)
+        ph["rested_v"] = round(v, 3)
+        ph["note"] = "stable" if stable else "60 min cap (not stable)"
+        run["rest_top_v"] = round(v, 3)
+        if run.get("top") is not None:
+            run["top"]["rested_v"] = round(v, 3)
+        self._next("discharge", s, writer)
+
+    def _phase_discharge(self, s, writer) -> None:
+        run = self.run
+        cfg = run["cfg"]
+        mono = s["mono"]
+        ph = run["phases"][-1]
+        end_by, text, cut_v = None, None, None
+        if self._timer("floor", s["v"] <= cfg["cutoff_v"], mono) >= CAL_FLOOR_HOLD_S:
+            end_by, text, cut_v = "floor", f"pack reached {cfg['cutoff_v']:g} V", round(s["v"], 2)
+        elif s["v"] < CAL_BMS_V and s["out_mode"] == 2:
+            end_by, text, cut_v = "bms_cutoff", f"pack reads {s['v']:.1f} V (BMS cut out)", round(s["v"], 2)
+        else:
+            ev = self._det.feed(s, self._phase_age()) if self._det is not None else None
+            if ev is not None:
+                # The inverter handing the load back at its own To grid is the floor, not a BMS.
+                at_floor = s["v"] <= cfg["cutoff_v"] + 0.5 and ev["trigger"] == "battery_left_output"
+                end_by = "floor" if at_floor else "bms_cutoff"
+                text, cut_v = ev["text"], ev["cut_v"]
+                ph["trigger"] = ev["trigger"]
+        if end_by is None:
+            return
+        ph.update(end_by=end_by, cut_v=cut_v, note=text)
+        run["bottom"] = {"end_by": end_by, "trigger": ph.get("trigger", end_by), "cut_v": cut_v, "text": text,
+                         "cut_epoch": self.clock(), "nudge_wh": None, "nudge_note": None, "rested_v": None}
+        # capacity: everything that left the pack from the top cutoff to here
+        top_i = next((i for i, p in enumerate(run["phases"]) if p["name"] == "charge"), 0)
+        after = run["phases"][top_i + 1:]
+        run["capacity_ah"] = round(sum(p["ah_out"] - p["ah_in"] for p in after), 2)
+        run["capacity_wh"] = round(sum(p["wh_out"] - p["wh_in"] for p in after), 1)
+        self._next("nudge_bottom", s, writer)
+
+    def _phase_nudge_bottom(self, s, writer) -> None:
+        run = self.run
+        ph = run["phases"][-1]
+        cfg = run["cfg"]
+        age = self._phase_age()
+        got = ph["wh_in"]
+        if got < cfg["nudge_wh"] and age < CAL_NUDGE_CAP_S:
+            return
+        ph["note"] = f"{got:.0f} Wh charged" if got >= cfg["nudge_wh"] else \
+            f"only {got:.0f} Wh in 45 min; moved on"
+        if run.get("bottom") is not None:
+            run["bottom"]["nudge_wh"] = round(got, 1)
+            run["bottom"]["nudge_note"] = ph["note"]
+        self._next("rest_bottom", s, writer)
 
     def _phase_rest_bottom(self, s, writer) -> None:
+        if s["v"] < CAL_BMS_V:
+            self._abort(f"pack still reads {s['v']:.1f} V after the small charge (BMS open?)", writer)
+            return
         v = self._rest_step(s)
         if v is None:
             return
         run = self.run
         run["phases"][-1]["rested_v"] = round(v, 3)
         run["rest_bottom_v"] = round(v, 3)
+        if run.get("bottom") is not None:
+            run["bottom"]["rested_v"] = round(v, 3)
         if self.soc is not None and run["capacity_ah"]:
             self.soc.set_capacity(run["capacity_ah"], run["capacity_wh"], self.clock())
-        self._close_phase(self.clock())
-        self._open_phase("recharge", s, writer)
+        self._next("recharge", s, writer)
 
     # -- writes -------------------------------------------------------------
     def _write(self, key, value, writer, restoring=False) -> bool:
@@ -2864,6 +3376,7 @@ class Calibrator:
         run["phase"] = "restoring"
         run["restore_tries"] = 0
         run["restore_next"] = 0.0
+        self.pending_continue = None
         self._save()
         self._sync_cycle()
         if writer is not None:
@@ -2877,7 +3390,12 @@ class Calibrator:
         if any(self.read(k) is None for k in CAL_RESTORE_ORDER if snap.get(k) is not None):
             return                                   # wait until every setting has been read
         failed = []
-        for key in CAL_RESTORE_ORDER:
+        order = list(CAL_RESTORE_ORDER)
+        cur_bulk = self.read("bulk_charge_voltage")
+        if cur_bulk is not None and snap.get("bulk_charge_voltage") is not None and snap["bulk_charge_voltage"] > cur_bulk:
+            i, j = order.index("float_charge_voltage"), order.index("bulk_charge_voltage")
+            order[i], order[j] = order[j], order[i]  # raising: bulk first
+        for key in order:
             want = snap.get(key)
             if want is None:
                 continue
@@ -2914,9 +3432,12 @@ class Calibrator:
                          "started": run["started"], "ended": end, "capacity_ah": run.get("capacity_ah"),
                          "capacity_wh": run.get("capacity_wh"), "rest_top_v": run.get("rest_top_v"),
                          "rest_bottom_v": run.get("rest_bottom_v"), "writes": run.get("writes"),
+                         "top": run.get("top"), "bottom": run.get("bottom"), "cfg": run.get("cfg"),
                          "phases": [p["name"] for p in run["phases"]]}
         self.run = None
         self._t, self._rest = {}, None
+        if self.soc is not None:
+            self.soc.hold_auto_sync = False
         self._save()
 
     # -- status -------------------------------------------------------------
@@ -2928,7 +3449,9 @@ class Calibrator:
                    "active": run is not None, "starting": bool(self.pending_start), "message": self.message,
                    "live": None if s is None else {"v": s["v"], "charge_a": s["chg"], "discharge_a": s["dis"],
                                                    "grid": s["grid"], "output_mode": s["out_mode"]},
-                   "last_run": self.last_run, "phase_names": list(CAL_PHASES), "phase_labels": CAL_PHASE_LABELS}
+                   "last_run": self.last_run, "phase_names": list(CAL_PHASES), "phase_labels": CAL_PHASE_LABELS,
+                   "config": self._cfg(), "derived": cal_derived(self._cfg()),
+                   "awaiting_confirm": bool(run and run["phase"] == "await_confirm")}
             if run is not None:
                 ph = run["phases"][-1] if run["phases"] else None
                 out["run"] = {"id": run.get("id"), "phase": run["phase"],
@@ -2939,9 +3462,17 @@ class Calibrator:
                               "status": run["status"], "reason": run.get("reason"), "phases": run["phases"],
                               "rest_top_v": run["rest_top_v"], "rest_bottom_v": run["rest_bottom_v"],
                               "capacity_ah": run["capacity_ah"], "capacity_wh": run["capacity_wh"],
+                              "top": run.get("top"), "bottom": run.get("bottom"), "reconnect": run.get("reconnect"),
+                              "nudge_wh_so_far": None if not ph or ph["name"] not in ("nudge_top", "nudge_bottom")
+                              else round(ph["wh_out"] if ph["name"] == "nudge_top" else ph["wh_in"], 1),
                               "writes": run["writes"], "recent_writes": run["write_log"][-10:],
                               "restore_failed": run.get("restore_failed"), "snapshot": run["snapshot"],
                               "chargectl_paused": run.get("chargectl_paused")}
+                if run["phase"] == "await_confirm":
+                    out["continue_token"] = self.continue_token()
+                    out["token_ttl_s"] = CAL_TOKEN_TTL_S
+                    out["prompt"] = ("Read the four battery meters. Batteries look balanced? Continue to discharge "
+                                     "(or Rest again).")
             else:
                 problems = self.preconditions()
                 out["can_start"] = not problems
@@ -2957,7 +3488,8 @@ class Calibrator:
             if run is None:
                 return {"active": False, "last_status": (self.last_run or {}).get("status")}
             return {"active": True, "phase": run["phase"], "phase_label": CAL_PHASE_LABELS.get(run["phase"], run["phase"]),
-                    "elapsed_s": round(self.clock() - run["started"], 1)}
+                    "elapsed_s": round(self.clock() - run["started"], 1),
+                    "awaiting_confirm": run["phase"] == "await_confirm"}
 
 
 calibrator = None
@@ -2980,10 +3512,19 @@ def handle_calibration_request(method, path, body):
         return 503, {"ok": False, "message": "calibration is not available"}
     if method == "GET" and path == "/api/v1/calibration/status":
         return 200, calibrator.status()
+    if path == "/api/v1/calibration/config" and method in ("GET", "POST"):
+        return calibrator.config_request(method, body)
     if method == "POST" and path == "/api/v1/calibration/start":
         if not isinstance(body, dict) or body.get("accept") != "START CALIBRATION":
             return 400, {"ok": False, "message": 'body must include "accept": "START CALIBRATION" and "confirm"'}
         code, payload = calibrator.request_start(body.get("confirm"))
+        if code == 202:
+            wake.set()
+        return code, payload
+    if method == "POST" and path == "/api/v1/calibration/continue":
+        if not isinstance(body, dict) or body.get("accept") != "CONTINUE CALIBRATION":
+            return 400, {"ok": False, "message": 'body must include "accept": "CONTINUE CALIBRATION" and "confirm"'}
+        code, payload = calibrator.request_continue(body.get("confirm"), body.get("action") or "discharge")
         if code == 202:
             wake.set()
         return code, payload
@@ -3695,7 +4236,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
             self._json(code, payload)
-        elif path == "/api/v1/calibration/status":
+        elif path in ("/api/v1/calibration/status", "/api/v1/calibration/config"):
             try:
                 code, payload = handle_calibration_request("GET", path, None)
             except Exception as exc:
@@ -3739,6 +4280,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/calibration/status",
                         "POST /api/v1/calibration/start",
                         "POST /api/v1/calibration/cancel",
+                        "POST /api/v1/calibration/continue",
+                        "GET /api/v1/calibration/config",
+                        "POST /api/v1/calibration/config",
                     ],
                 },
             )
@@ -3753,7 +4297,8 @@ class ApiHandler(BaseHTTPRequestHandler):
         if path == "/api/v1/tallies/reset":
             self._post_tallies_reset()
             return
-        if path in ("/api/v1/calibration/start", "/api/v1/calibration/cancel"):
+        if path in ("/api/v1/calibration/start", "/api/v1/calibration/cancel", "/api/v1/calibration/continue",
+                    "/api/v1/calibration/config"):
             self._post_calibration(path)
             return
         if path != "/api/v1/set":

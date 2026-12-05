@@ -2,7 +2,7 @@ package com.dkraft.powhvm6
 
 import org.json.JSONObject
 
-/** One calibration phase (v1.18 writes these): charge, rest_top, discharge, rest_bottom, recharge. */
+/** One calibration phase: charge, rest_top, nudge_top, await_confirm, measure_top, discharge, nudge_bottom, rest_bottom, recharge (v1.20). */
 data class CyclePhase(val name: String, val startMs: Long?, val endMs: Long?, val restedV: Double?)
 
 /** Summary of a stored battery cycle (GET /api/v1/cycles/last). */
@@ -31,7 +31,14 @@ data class CycleSummary(
     val restBottomV: Double? = null,
     val capacityAh: Double? = null,
     val capacityWh: Double? = null,
-    val status: String? = null
+    val status: String? = null,
+    val topEnd: String? = null,
+    val topCutV: Double? = null,
+    val topSettledV: Double? = null,
+    val bottomEnd: String? = null,
+    val bottomCutV: Double? = null,
+    val nudgeTopWh: Double? = null,
+    val nudgeBottomWh: Double? = null
 )
 
 /** One point of a cycle's minute series (averaged when the Pi downsamples). */
@@ -100,7 +107,14 @@ object CyclesApi {
                 restBottomV = optD(it, "rest_bottom_v"),
                 capacityAh = optD(it, "capacity_ah"),
                 capacityWh = optD(it, "capacity_wh"),
-                status = optS(it, "status")
+                status = optS(it, "status"),
+                topEnd = optS(it, "top_end"),
+                topCutV = optD(it, "top_cut_v"),
+                topSettledV = optD(it, "top_settled_v"),
+                bottomEnd = optS(it, "bottom_end"),
+                bottomCutV = optD(it, "bottom_cut_v"),
+                nudgeTopWh = optD(it, "nudge_top_wh"),
+                nudgeBottomWh = optD(it, "nudge_bottom_wh")
             )
         }
         val series = mutableListOf<CyclePoint>()

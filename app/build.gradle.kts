@@ -11,8 +11,8 @@ android {
         applicationId = "com.dkraft.powhvm6"
         minSdk = 26
         targetSdk = 34
-        versionCode = 20
-        versionName = "1.19"
+        versionCode = 21
+        versionName = "1.20"
     }
 
     buildTypes {

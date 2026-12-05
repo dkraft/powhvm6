@@ -138,7 +138,8 @@ class CycleTests(unittest.TestCase):
         self.assertTrue(r["ok"])
         self.assertIsNone(r["cycle"])
         self.assertEqual(r["series"], [])
-        self.assertEqual(r["phases_schema"], ["charge", "rest_top", "discharge", "rest_bottom", "recharge"])
+        self.assertEqual(r["phases_schema"], ["charge", "rest_top", "nudge_top", "await_confirm", "measure_top",
+                                             "discharge", "nudge_bottom", "rest_bottom", "recharge"])
         phases = [{"name": "charge", "start": T0, "end": T0 + 3600, "wh_in": 900.0},
                   {"name": "rest_top", "start": T0 + 3600, "end": T0 + 5400, "rested_v": 53.4}]
         self.c.db.execute(

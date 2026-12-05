@@ -384,6 +384,53 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** Only called from the Continue / Rest again dialog; [token] is the one that dialog showed. */
+    fun continueCalibration(token: String, action: String) {
+        viewModelScope.launch {
+            calBusy = true
+            calMessage = null
+            try {
+                calMessage = onRoute { CalibrationApi.continueRun(it, token, action) }
+            } catch (e: Exception) {
+                calMessage = msg(e)
+            }
+            refreshCalibration()
+            calBusy = false
+        }
+    }
+
+    var calConfig by mutableStateOf<CalConfig?>(null)
+        private set
+    var calConfigError by mutableStateOf<String?>(null)
+        private set
+
+    fun loadCalConfig() {
+        viewModelScope.launch {
+            calConfigError = null
+            try {
+                calConfig = onRoute { CalibrationApi.config(it) }
+            } catch (e: Exception) {
+                calConfigError = msg(e)
+            }
+        }
+    }
+
+    /** Saves calibration config on the Pi. Not an inverter write. [done] gets true on success. */
+    fun saveCalConfig(values: Map<String, Double>, done: (Boolean) -> Unit) {
+        viewModelScope.launch {
+            calConfigError = null
+            try {
+                calConfig = onRoute { CalibrationApi.saveConfig(it, values) }
+                calMessage = "Calibration settings saved (no inverter write)"
+                refreshCalibration()
+                done(true)
+            } catch (e: Exception) {
+                calConfigError = msg(e)
+                done(false)
+            }
+        }
+    }
+
     fun cancelCalibration() {
         viewModelScope.launch {
             calBusy = true

@@ -234,6 +234,18 @@ private fun CycleBody(c: CycleSummary, pts: List<CyclePoint>, isCalibration: Boo
             "Rested: top " + f2(c.restTopV, " V") + " · bottom " + f2(c.restBottomV, " V"),
             style = MaterialTheme.typography.bodySmall
         )
+    if (isCalibration && (c.topEnd != null || c.bottomEnd != null)) {
+        val top = com.dkraft.powhvm6.calEndText(c.topEnd, c.topCutV)
+        val bot = com.dkraft.powhvm6.calEndText(c.bottomEnd, c.bottomCutV)
+        Text(
+            listOfNotNull(
+                top?.let { "Top end: $it" + (c.topSettledV?.let { v -> " · settled " + f2(v, " V") } ?: "") +
+                    (c.nudgeTopWh?.let { w -> " · drew " + Math.round(w) + " Wh" } ?: "") },
+                bot?.let { "Bottom end: $it" + (c.nudgeBottomWh?.let { w -> " · charged " + Math.round(w) + " Wh" } ?: "") }
+            ).joinToString("\n"),
+            style = MaterialTheme.typography.bodySmall
+        )
+    }
     if (isCalibration && c.capacityAh != null)
         Text(
             "Measured capacity " + f1(c.capacityAh, " Ah") + (c.capacityWh?.let { " · " + wh(it) } ?: ""),
@@ -248,7 +260,7 @@ private fun CycleBody(c: CycleSummary, pts: List<CyclePoint>, isCalibration: Boo
         )
     if (isCalibration && c.phases.isNotEmpty())
         Text(
-            c.phases.joinToString(" → ") { it.name.replace('_', ' ') },
+            c.phases.joinToString(" → ") { com.dkraft.powhvm6.calPhaseLabel(it.name) },
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
         )
@@ -279,7 +291,7 @@ private fun CycleBody(c: CycleSummary, pts: List<CyclePoint>, isCalibration: Boo
             p.loadW?.let { rows += CursorRow("Load", "${Math.round(it)} W") }
             p.pvW?.let { rows += CursorRow("Solar", "${Math.round(it)} W") }
             p.soc?.let { rows += CursorRow("SoC est.", "${Math.round(it)} %") }
-            p.phase?.let { rows += CursorRow("Phase", it.replace('_', ' ')) }
+            p.phase?.let { rows += CursorRow("Phase", com.dkraft.powhvm6.calPhaseLabel(it)) }
             rows
         }
     )
