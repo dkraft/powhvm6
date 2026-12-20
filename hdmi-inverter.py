@@ -3702,7 +3702,10 @@ EVENT_METRICS = {
 }
 
 TRACKER_COLS = ("name", "metric", "start_op", "start_value", "min_s", "end_op", "end_value",
-                "end_hold_s", "max_s", "enabled")
+                "end_hold_s", "max_s", "enabled", "alert_s", "alert_repeat_s")
+# Changing only these (or the name) never closes a running event.
+TRACKER_SOFT_COLS = ("name", "enabled", "alert_s", "alert_repeat_s")
+ALERT_KEEP_DAYS = 90
 
 SEED_TRACKERS = [
     {"name": "Well pump", "metric": "load_power", "start_op": ">", "start_value": 800.0,
@@ -3762,6 +3765,10 @@ def validate_tracker(body, base=None) -> dict:
     out["max_s"] = None if max_s in (None, 0) else _num(src, "max_s", 1, 7 * 86400)
     if out["max_s"] is not None and out["max_s"] < out["min_s"]:
         raise ValueError("max_s must be at least min_s")
+    # Overrun alert: alert_s = seconds after the event start; alert_repeat_s = re-notify interval.
+    for k in ("alert_s", "alert_repeat_s"):
+        v = src.get(k)
+        out[k] = None if v in (None, 0, "") else _num(src, k, 1, 7 * 86400)
     en = src.get("enabled", True)
     if not isinstance(en, bool):
         raise ValueError("enabled must be true or false")
@@ -3784,6 +3791,8 @@ def tracker_summary(t) -> str:
          f"ends {t['end_op']} {n(t['end_value'])} {unit} for {n(t['end_hold_s'])} s")
     if t.get("max_s"):
         s += f"; max {n(t['max_s'] / 60.0)} min"
+    if t.get("alert_s"):
+        s += f"; alert after {n(t['alert_s'] / 60.0)} min"
     return s
 
 
@@ -3800,11 +3809,20 @@ class _Live:
         self.peak = None
         self.end_mark = None   # (t, integral, peak) when the end condition first became true
         self.saved_at = 0.0    # last time this state was checkpointed to the meta table
+        # Overrun alert for the current event (also while latched after max_s).
+        self.overrun = False
+        self.overrun_at = None
+        self.alert_id = None
+        self.latch_start = None   # event start kept while latched, for the overrun clock
+        self.latch_event = None   # id of the truncated event row written at max_s
 
     def to_json(self) -> str:
         return json.dumps({"active": self.active, "latched": self.latched, "start": self.start,
                            "last_t": self.last_t, "last_v": self.last_v, "integral": self.integral,
-                           "peak": self.peak, "end_mark": self.end_mark})
+                           "peak": self.peak, "end_mark": self.end_mark,
+                           "overrun": self.overrun, "overrun_at": self.overrun_at,
+                           "alert_id": self.alert_id, "latch_start": self.latch_start,
+                           "latch_event": self.latch_event})
 
     @classmethod
     def from_json(cls, text):
@@ -3821,6 +3839,11 @@ class _Live:
         lv.end_mark = tuple(em) if em else None
         if lv.active and (lv.start is None or lv.last_t is None):
             lv.active = False
+        lv.overrun = bool(d.get("overrun"))
+        lv.overrun_at = d.get("overrun_at")
+        lv.alert_id = d.get("alert_id")
+        lv.latch_start = d.get("latch_start")
+        lv.latch_event = d.get("latch_event")
         return lv
 
 
@@ -3851,6 +3874,7 @@ class EventEngine:
             CREATE INDEX IF NOT EXISTS events_tracker ON events(tracker_id, start);
             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
         """)
+        self._migrate()
         self.live = {}
         self.last_sample = None
         self.next_prune = 0.0
@@ -3861,6 +3885,34 @@ class EventEngine:
         self.trackers = self._load()
         self._restore_live()
 
+    def _migrate(self) -> None:
+        """Add the overrun-alert columns/table to an older database (idempotent)."""
+        def cols(table):
+            return {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+        have = cols("trackers")
+        for c in ("alert_s", "alert_repeat_s"):
+            if c not in have:
+                self.db.execute(f"ALTER TABLE trackers ADD COLUMN {c} REAL")
+        have = cols("events")
+        if "overrun" not in have:
+            self.db.execute("ALTER TABLE events ADD COLUMN overrun INTEGER NOT NULL DEFAULT 0")
+        if "overrun_at" not in have:
+            self.db.execute("ALTER TABLE events ADD COLUMN overrun_at REAL")
+        self.db.executescript("""
+            CREATE TABLE IF NOT EXISTS alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                tracker_id INTEGER NOT NULL,
+                tracker_name TEXT NOT NULL,
+                event_start REAL NOT NULL,
+                raised_at REAL NOT NULL,
+                last_notified_at REAL NOT NULL,
+                cleared_at REAL,
+                kind TEXT NOT NULL,
+                message TEXT NOT NULL,
+                acked INTEGER NOT NULL DEFAULT 0);
+            CREATE INDEX IF NOT EXISTS alerts_tracker ON alerts(tracker_id, event_start);
+        """)
+
     # -- storage -----------------------------------------------------------
     def _load(self) -> dict:
         return {r["id"]: dict(r) for r in self.db.execute("SELECT * FROM trackers ORDER BY id")}
@@ -3868,12 +3920,14 @@ class EventEngine:
     def _insert(self, t, now) -> int:
         cur = self.db.execute(
             "INSERT INTO trackers (name, metric, start_op, start_value, min_s, end_op, end_value,"
-            " end_hold_s, max_s, enabled, created, since) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            " end_hold_s, max_s, enabled, created, since, alert_s, alert_repeat_s)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (t["name"], t["metric"], t["start_op"], t["start_value"], t["min_s"], t["end_op"],
-             t["end_value"], t["end_hold_s"], t["max_s"], int(t["enabled"]), now, now))
+             t["end_value"], t["end_hold_s"], t["max_s"], int(t["enabled"]), now, now,
+             t.get("alert_s"), t.get("alert_repeat_s")))
         return cur.lastrowid
 
-    def _record(self, t, start, end, integral, peak, truncated) -> None:
+    def _record(self, t, start, end, integral, peak, truncated, overrun=False, overrun_at=None):
         dur = max(0.0, end - start)
         if dur < t["min_s"]:
             return
@@ -3881,9 +3935,11 @@ class EventEngine:
         kwh = integral / 3.6e6 if unit == "W" else None
         avg = integral / dur if dur > 0 else peak
         self.db.execute(
-            "INSERT INTO events (tracker_id, start, end, duration_s, peak, avg, kwh, truncated)"
-            " VALUES (?,?,?,?,?,?,?,?)",
-            (t["id"], start, end, dur, peak, avg, kwh, int(truncated)))
+            "INSERT INTO events (tracker_id, start, end, duration_s, peak, avg, kwh, truncated,"
+            " overrun, overrun_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (t["id"], start, end, dur, peak, avg, kwh, int(truncated),
+             int(bool(overrun)), overrun_at if overrun else None))
+        return self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
         self.db.execute("UPDATE trackers SET count = count + 1, kwh = kwh + ?, total_s = total_s + ?"
                         " WHERE id = ?", (kwh or 0.0, dur, t["id"]))
         row = self.db.execute("SELECT count, kwh, total_s FROM trackers WHERE id=?", (t["id"],)).fetchone()
@@ -3926,15 +3982,83 @@ class EventEngine:
             return
         self.next_prune = now + 3600
         self.db.execute("DELETE FROM events WHERE end < ?", (now - EVENT_KEEP_DAYS * 86400,))
+        self.db.execute("DELETE FROM alerts WHERE cleared_at IS NOT NULL AND cleared_at < ?",
+                        (now - ALERT_KEEP_DAYS * 86400,))
 
     # -- engine ------------------------------------------------------------
     def _finish(self, t, lv, end, integral, peak, truncated=False) -> None:
-        self._record(t, lv.start, end, integral, peak, truncated)
+        row = self._record(t, lv.start, end, integral, peak, truncated, lv.overrun, lv.overrun_at)
+        start = lv.start
         lv.active = False
         lv.start = None
         lv.integral = 0.0
         lv.peak = None
         lv.end_mark = None
+        if truncated:
+            # Still running physically: keep the overrun clock and alert until the end condition.
+            lv.latch_start = start
+            lv.latch_event = row if lv.overrun or t.get("alert_s") else None
+        else:
+            self._clear_overrun(lv, end)
+
+    def _clear_overrun(self, lv, when) -> None:
+        if lv.alert_id is not None:
+            self.db.execute("UPDATE alerts SET cleared_at=? WHERE id=? AND cleared_at IS NULL",
+                            (when, lv.alert_id))
+        lv.overrun = False
+        lv.overrun_at = None
+        lv.alert_id = None
+        lv.latch_start = None
+        lv.latch_event = None
+
+    @staticmethod
+    def _fmt_dur(sec) -> str:
+        sec = int(round(sec))
+        h, m = divmod(sec // 60, 60)
+        return (f"{h} h {m} min" if h else f"{m} min") if sec >= 60 else f"{sec} s"
+
+    def _check_overrun(self, t, lv, now) -> None:
+        """Raise/repeat the overrun alert once the current event (running or latched) is too long."""
+        alert_s = t.get("alert_s")
+        if not alert_s:
+            return
+        start = lv.start if lv.active else (lv.latch_start if lv.latched else None)
+        if start is None:
+            return
+        if not lv.overrun:
+            if now - start < alert_s:
+                return
+            lv.overrun = True
+            lv.overrun_at = now
+            unit = EVENT_METRICS.get(t["metric"], ("", "", None))[1]
+            msg = (f"{t['name']} has run {self._fmt_dur(now - start)} "
+                   f"(alert after {self._fmt_dur(alert_s)})")
+            # Reuse an alert left open by an earlier crash/restart of the same event.
+            row = self.db.execute("SELECT id FROM alerts WHERE tracker_id=? AND event_start=? AND"
+                                  " kind='overrun' AND cleared_at IS NULL ORDER BY id DESC LIMIT 1",
+                                  (t["id"], start)).fetchone()
+            if row:
+                lv.alert_id = row[0]
+            else:
+                cur = self.db.execute(
+                    "INSERT INTO alerts (tracker_id, tracker_name, event_start, raised_at,"
+                    " last_notified_at, kind, message) VALUES (?,?,?,?,?,'overrun',?)",
+                    (t["id"], t["name"], start, now, now, msg))
+                lv.alert_id = cur.lastrowid
+            if lv.latched and lv.latch_event:
+                self.db.execute("UPDATE events SET overrun=1, overrun_at=? WHERE id=?",
+                                (now, lv.latch_event))
+            self._save_live(t["id"], lv, now, force=True)
+            return
+        rep_s = t.get("alert_repeat_s")
+        if rep_s and lv.alert_id is not None:
+            row = self.db.execute("SELECT last_notified_at, acked, cleared_at FROM alerts WHERE id=?",
+                                  (lv.alert_id,)).fetchone()
+            if row and not row[1] and row[2] is None and now - row[0] >= rep_s:
+                unit = EVENT_METRICS.get(t["metric"], ("", "", None))[1]
+                self.db.execute("UPDATE alerts SET last_notified_at=?, message=? WHERE id=?",
+                                (now, f"{t['name']} still running after {self._fmt_dur(now - start)}",
+                                 lv.alert_id))
 
     def feed(self, now, values) -> None:
         """One good sample: epoch seconds and {metric: value}. Called from the poll loop."""
@@ -3943,6 +4067,8 @@ class EventEngine:
             for tid, t in self.trackers.items():
                 lv = self.live.setdefault(tid, _Live())
                 if not t["enabled"]:
+                    if lv.alert_id is not None:
+                        self._clear_overrun(lv, now)
                     continue
                 v = values.get(t["metric"])
                 if v is None:
@@ -3965,6 +4091,7 @@ class EventEngine:
                             continue
                     else:
                         lv.end_mark = None
+                    self._check_overrun(t, lv, now)
                     if t["max_s"] and now - lv.start >= t["max_s"]:
                         self._finish(t, lv, now, lv.integral, lv.peak, truncated=True)
                         lv.latched = True
@@ -3972,7 +4099,9 @@ class EventEngine:
                 if lv.latched:
                     if _cmp(t["end_op"], v, t["end_value"]):
                         lv.latched = False
+                        self._clear_overrun(lv, now)
                     else:
+                        self._check_overrun(t, lv, now)
                         continue
                 if _cmp(t["start_op"], v, t["start_value"]):
                     lv.active = True
@@ -4002,6 +4131,7 @@ class EventEngine:
             "start_op": t["start_op"], "start_value": t["start_value"], "min_s": t["min_s"],
             "end_op": t["end_op"], "end_value": t["end_value"], "end_hold_s": t["end_hold_s"],
             "max_s": t["max_s"], "enabled": bool(t["enabled"]),
+            "alert_s": t.get("alert_s"), "alert_repeat_s": t.get("alert_repeat_s"),
             "summary": tracker_summary(t),
             "count": t["count"], "kwh": round(t["kwh"], 4), "total_s": round(t["total_s"], 1),
             "since": iso_local(t["since"]), "since_epoch": t["since"],
@@ -4013,6 +4143,11 @@ class EventEngine:
             "live_peak": lv.peak if running else None,
             "live_kwh": round(lv.integral / 3.6e6, 4) if running and unit == "W" else None,
             "live_value": lv.last_v if running else None,
+            "latched": bool(lv.latched and t["enabled"]),
+            "overrun": bool(lv.overrun and t["enabled"]),
+            "overrun_at": iso_local(lv.overrun_at) if lv.overrun and t["enabled"] else None,
+            "overrun_at_epoch": lv.overrun_at if lv.overrun and t["enabled"] else None,
+            "alert_id": lv.alert_id if t["enabled"] else None,
             "last_event": self._event_api(last) if last else None,
         }
 
@@ -4024,7 +4159,9 @@ class EventEngine:
                 "duration_s": round(r["duration_s"], 1),
                 "peak": r["peak"], "avg": None if r["avg"] is None else round(r["avg"], 1),
                 "kwh": None if r["kwh"] is None else round(r["kwh"], 4),
-                "truncated": bool(r["truncated"])}
+                "truncated": bool(r["truncated"]),
+                "overrun": bool(r["overrun"]) if "overrun" in r.keys() else False,
+                "overrun_at": iso_local(r["overrun_at"]) if "overrun_at" in r.keys() and r["overrun_at"] else None}
 
     def list_api(self) -> dict:
         with self.lock:
@@ -4035,7 +4172,7 @@ class EventEngine:
                 "last_sample": iso_local(self.last_sample),
                 "keep_days": EVENT_KEEP_DAYS,
                 "metrics": [{"id": k, "label": v[0], "unit": v[1]} for k, v in EVENT_METRICS.items()],
-                "defaults": dict(SEED_TRACKERS[0], name="New tracker"),
+                "defaults": dict(SEED_TRACKERS[0], name="New tracker", alert_s=None, alert_repeat_s=None),
                 "trackers": [self._tracker_api(t, now) for t in self.trackers.values()],
             }
 
@@ -4072,12 +4209,13 @@ class EventEngine:
             if old is None:
                 raise KeyError(tid)
             t = validate_tracker(body, base={k: old[k] for k in TRACKER_COLS} | {"enabled": bool(old["enabled"])})
-            rule_changed = any(t[k] != old[k] for k in TRACKER_COLS if k not in ("name", "enabled"))
+            rule_changed = any(t[k] != old[k] for k in TRACKER_COLS if k not in TRACKER_SOFT_COLS)
             self.db.execute(
                 "UPDATE trackers SET name=?, metric=?, start_op=?, start_value=?, min_s=?, end_op=?,"
-                " end_value=?, end_hold_s=?, max_s=?, enabled=? WHERE id=?",
+                " end_value=?, end_hold_s=?, max_s=?, enabled=?, alert_s=?, alert_repeat_s=? WHERE id=?",
                 (t["name"], t["metric"], t["start_op"], t["start_value"], t["min_s"], t["end_op"],
-                 t["end_value"], t["end_hold_s"], t["max_s"], int(t["enabled"]), tid))
+                 t["end_value"], t["end_hold_s"], t["max_s"], int(t["enabled"]),
+                 t["alert_s"], t["alert_repeat_s"], tid))
             lv = self.live.get(tid)
             if lv and lv.active and (rule_changed or not t["enabled"]):
                 # Close the running event under the old rule (counted only if long enough).
@@ -4085,6 +4223,11 @@ class EventEngine:
                 self._finish(old, lv, end, integ, pk)
             if lv and (rule_changed or not t["enabled"]):
                 lv.latched = False
+            if lv and (rule_changed or not t["enabled"]) and lv.alert_id is not None:
+                self._clear_overrun(lv, time.time())
+            if lv and not t.get("alert_s") and lv.alert_id is not None:
+                # Alert switched off: close the open alert, keep the event running.
+                self._clear_overrun(lv, time.time())
             self.trackers = self._load()
         return self.get_api(tid)
 
@@ -4106,10 +4249,72 @@ class EventEngine:
                 raise KeyError(tid)
             self.db.execute("DELETE FROM events WHERE tracker_id=?", (tid,))
             self.db.execute("DELETE FROM trackers WHERE id=?", (tid,))
+            self.db.execute("DELETE FROM alerts WHERE tracker_id=?", (tid,))
             self.db.execute("DELETE FROM meta WHERE k=?", (f"live:{tid}",))
             self.live.pop(tid, None)
             self.trackers = self._load()
         return {"ok": True, "deleted": tid}
+
+
+    # -- alerts ------------------------------------------------------------
+    @staticmethod
+    def _alert_api(r) -> dict:
+        return {"id": r["id"], "tracker_id": r["tracker_id"], "tracker_name": r["tracker_name"],
+                "kind": r["kind"], "message": r["message"],
+                "event_start": iso_local(r["event_start"]), "event_start_epoch": r["event_start"],
+                "raised_at": iso_local(r["raised_at"]), "raised_at_epoch": r["raised_at"],
+                "last_notified_at": iso_local(r["last_notified_at"]),
+                "last_notified_at_epoch": r["last_notified_at"],
+                "cleared_at": iso_local(r["cleared_at"]), "cleared_at_epoch": r["cleared_at"],
+                "active": r["cleared_at"] is None, "acked": bool(r["acked"])}
+
+    def alerts_api(self, active=False, since=None, limit=100) -> dict:
+        with self.lock:
+            sql = "SELECT * FROM alerts WHERE 1=1"
+            args = []
+            if active:
+                sql += " AND cleared_at IS NULL"
+            if since is not None:
+                sql += " AND id > ?"
+                args.append(int(since))
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(max(1, min(int(limit), 1000)))
+            rows = self.db.execute(sql, args).fetchall()
+            n = self.db.execute("SELECT COUNT(*) FROM alerts WHERE cleared_at IS NULL").fetchone()[0]
+            return {"alerts": [self._alert_api(r) for r in rows], "active_count": n,
+                    "now": iso_local(time.time())}
+
+    def ack_alert(self, aid) -> dict:
+        with self.lock:
+            row = self.db.execute("SELECT * FROM alerts WHERE id=?", (aid,)).fetchone()
+            if row is None:
+                raise KeyError(aid)
+            self.db.execute("UPDATE alerts SET acked=1 WHERE id=?", (aid,))
+            row = self.db.execute("SELECT * FROM alerts WHERE id=?", (aid,)).fetchone()
+            return {"ok": True, "alert": self._alert_api(row)}
+
+
+def handle_alerts_request(method, path, query, body):
+    """Route /api/v1/alerts... Returns (code, payload)."""
+    eng = events_engine
+    if eng is None:
+        return 503, {"ok": False, "message": "event tracker database unavailable"}
+    parts = [p for p in path.split("/") if p][3:]  # after api, v1, alerts
+    try:
+        if method == "GET" and not parts:
+            q = parse_qs(query)
+            active = (q.get("active") or ["0"])[0] in ("1", "true", "yes")
+            since = (q.get("since") or [None])[0]
+            limit = (q.get("limit") or ["100"])[0]
+            return 200, eng.alerts_api(active, int(since) if since not in (None, "") else None,
+                                       int(limit))
+        if method == "POST" and len(parts) == 2 and parts[1] == "ack":
+            return 200, eng.ack_alert(int(parts[0]))
+        return 404, {"ok": False, "message": "not found"}
+    except KeyError:
+        return 404, {"ok": False, "message": "no such alert"}
+    except ValueError as exc:
+        return 422, {"ok": False, "message": str(exc)}
 
 
 events_engine = None  # created in main(); None when the database can't be opened
@@ -4222,6 +4427,13 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
         elif path == "/api/v1/settings":
             self._json(200, settings_payload())
+        elif path == "/api/v1/alerts" or path.startswith("/api/v1/alerts/"):
+            query = self.path.split("?", 1)[1] if "?" in self.path else ""
+            try:
+                code, payload = handle_alerts_request("GET", path, query, None)
+            except Exception as exc:
+                code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+            self._json(code, payload)
         elif path == "/api/v1/events" or path.startswith("/api/v1/events/"):
             query = self.path.split("?", 1)[1] if "?" in self.path else ""
             try:
@@ -4271,6 +4483,8 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/events/<id>",
                         "GET /api/v1/events/<id>/history?limit=N",
                         "POST /api/v1/events/<id>/update|pause|resume|reset|delete",
+                        "GET /api/v1/alerts?active=1&since=<id>",
+                        "POST /api/v1/alerts/<id>/ack",
                         "GET /api/v1/logs?name=chargectl|writes&lines=N",
                         "GET /api/v1/energy",
                         "GET /api/v1/energy/minutes?minutes=N",
@@ -4293,6 +4507,13 @@ class ApiHandler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/api/v1/events" or path.startswith("/api/v1/events/"):
             self._post_events(path)
+            return
+        if path == "/api/v1/alerts" or path.startswith("/api/v1/alerts/"):
+            try:
+                code, payload = handle_alerts_request("POST", path, "", None)
+            except Exception as exc:
+                code, payload = 500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"}
+            self._json(code, payload)
             return
         if path == "/api/v1/tallies/reset":
             self._post_tallies_reset()

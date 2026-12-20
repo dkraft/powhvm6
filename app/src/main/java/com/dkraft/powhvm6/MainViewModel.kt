@@ -40,7 +40,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     var keepScreenOn by mutableStateOf(settings.keepScreenOn)
+    var alertMonitor by mutableStateOf(settings.alertMonitor)
         private set
+
+    fun updateAlertMonitor(on: Boolean) {
+        settings.alertMonitor = on
+        alertMonitor = on
+        AlertMonitorService.sync(getApplication<android.app.Application>())
+    }
 
     fun updateKeepScreenOn(on: Boolean) {
         settings.keepScreenOn = on
@@ -302,6 +309,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     // ---- Events (generic power-event trackers held on the Pi; read-only w.r.t. the inverter) ----
 
     var events by mutableStateOf<EventsList?>(null)
+    /** Active alerts from GET /api/v1/alerts?active=1 (empty on older Pi scripts). */
+    var activeAlerts by mutableStateOf<List<PiAlert>>(emptyList())
         private set
     /** Wall clock when [events] arrived; the UI ticks live timers from here. */
     var eventsFetchedAtMs by mutableStateOf(0L)
@@ -343,6 +352,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             events = l
             eventsFetchedAtMs = System.currentTimeMillis()
             eventsError = null
+            activeAlerts = try { onRoute { AlertsApi.list(it, true) } } catch (e: Exception) { emptyList() }
         } catch (e: Exception) {
             eventsError = msg(e)
         }
@@ -515,6 +525,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** pause | resume | reset | delete */
+    fun ackAlert(alertId: Long) {
+        viewModelScope.launch {
+            try {
+                onRoute { AlertsApi.ack(it, alertId) }
+                refreshEvents()
+            } catch (e: Exception) {
+                eventsError = msg(e)
+            }
+        }
+    }
+
     fun trackerAction(id: Long, action: String) {
         viewModelScope.launch {
             eventsBusy = true

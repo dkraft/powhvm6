@@ -19,6 +19,11 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import android.Manifest
+import android.content.pm.PackageManager
+import android.os.Build
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -188,6 +193,10 @@ fun SettingsScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
                     Switch(checked = vm.keepScreenOn, onCheckedChange = { vm.updateKeepScreenOn(it) })
                 }
             }
+        }
+
+        item {
+            AlertMonitorCard(vm)
         }
 
         item {
@@ -363,6 +372,32 @@ fun FallbackCard(vm: MainViewModel) {
                 modifier = Modifier.fillMaxWidth()
             )
             TextButton(onClick = { save() }, enabled = portOk) { Text("Save fallback") }
+        }
+    }
+}
+
+@Composable
+private fun AlertMonitorCard(vm: MainViewModel) {
+    val launcher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        vm.updateAlertMonitor(granted)
+    }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Background alert monitor", style = MaterialTheme.typography.titleMedium)
+                Text(
+                    "Checks the Pi every 30 s, even when the app is closed, and notifies when a tracker runs past its alert time. Shows an ongoing status notification.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                )
+            }
+            Switch(checked = vm.alertMonitor, onCheckedChange = { on ->
+                if (on && Build.VERSION.SDK_INT >= 33) launcher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                else vm.updateAlertMonitor(on)
+            })
         }
     }
 }

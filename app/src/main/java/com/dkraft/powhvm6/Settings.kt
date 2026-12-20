@@ -60,6 +60,11 @@ class Settings(private val ctx: Context) {
         get() = prefs.getBoolean("keep_screen_on", false)
         set(v) = prefs.edit().putBoolean("keep_screen_on", v).apply()
 
+    /** Background alert monitor (foreground service polling /api/v1/alerts). Default off. */
+    var alertMonitor: Boolean
+        get() = prefs.getBoolean("alert_monitor", false)
+        set(v) = prefs.edit().putBoolean("alert_monitor", v).apply()
+
     /** Returns the set of hidden field ids. Empty means show all. */
     fun hiddenFields(): Set<String> {
         val s = prefs.getStringSet("hidden", emptySet()) ?: emptySet()

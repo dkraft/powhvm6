@@ -151,7 +151,7 @@ fun EventsScreen(
                 } else {
                     items(list.trackers, key = { it.id }) { t ->
                         TrackerCard(
-                            t, liveElapsed(t, vm.eventsFetchedAtMs, nowMs),
+                            vm, t, liveElapsed(t, vm.eventsFetchedAtMs, nowMs),
                             onClick = { onOpenHistory(t.id) },
                             onLongClick = { pending = Pending.Menu(t) }
                         )
@@ -267,7 +267,7 @@ private fun StatusLine(t: Tracker, elapsed: Double?) {
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TrackerCard(t: Tracker, elapsed: Double?, onClick: () -> Unit, onLongClick: () -> Unit) {
+private fun TrackerCard(vm: MainViewModel, t: Tracker, elapsed: Double?, onClick: () -> Unit, onLongClick: () -> Unit) {
     Card(
         modifier = Modifier
             .fillMaxWidth()
@@ -298,6 +298,25 @@ private fun TrackerCard(t: Tracker, elapsed: Double?, onClick: () -> Unit, onLon
                 color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
             )
             StatusLine(t, elapsed)
+            if (t.overrun) {
+                val alert = vm.activeAlerts.firstOrNull { it.id == t.alertId }
+                Row(
+                    Modifier.fillMaxWidth().background(RUNNING.copy(alpha = 0.15f), RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        (alert?.message ?: "${t.name} is running past its alert time") +
+                            (if (alert?.acked == true) " · acknowledged" else ""),
+                        style = MaterialTheme.typography.bodyMedium, color = RUNNING,
+                        fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f)
+                    )
+                    val aid = t.alertId
+                    if (aid != null && alert?.acked != true) {
+                        TextButton(onClick = { vm.ackAlert(aid) }) { Text("Ack") }
+                    }
+                }
+            }
             t.lastEvent?.let { e ->
                 Text(
                     "Last: ${fmtWhen(e.startMs)} · ${fmtDuration(e.durationS)} · peak ${fmtValue(e.peak, t.unit)}" +
@@ -345,7 +364,7 @@ private fun HistoryView(
     ) {
         if (t != null) {
             item {
-                TrackerCard(t, liveElapsed(t, vm.eventsFetchedAtMs, nowMs), onClick = {}, onLongClick = { onLongPress(t) })
+                TrackerCard(vm, t, liveElapsed(t, vm.eventsFetchedAtMs, nowMs), onClick = {}, onLongClick = { onLongPress(t) })
             }
         }
         vm.eventHistoryError?.let { item { ErrorCard(it) } }
@@ -389,7 +408,11 @@ private fun HistoryRow(e: PowerEvent, unit: String) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp), verticalAlignment = Alignment.CenterVertically) {
         val st = MaterialTheme.typography.bodyMedium
         Text(fmtWhen(e.startMs), style = st, modifier = Modifier.weight(1.6f))
-        Text(fmtDuration(e.durationS) + if (e.truncated) "+" else "", style = st, modifier = Modifier.weight(1f))
+        Column(Modifier.weight(1f)) {
+            Text(fmtDuration(e.durationS) + if (e.truncated) "+" else "", style = st)
+            if (e.overrun) Text("OVERRUN", style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.Bold, color = RUNNING)
+        }
         Text(fmtValue(e.peak, unit), style = st, modifier = Modifier.weight(1f))
         if (unit == "W") Text(fmtKwh(e.kwh), style = st, modifier = Modifier.weight(1.1f))
     }
@@ -480,6 +503,7 @@ private fun TrackerForm(
                 NumField("held for (seconds)", d.endHoldS) { d = d.copy(endHoldS = it) }
 
                 NumField("Max duration (minutes, blank = none)", d.maxMin) { d = d.copy(maxMin = it) }
+                NumField("Alert after (minutes, blank = off)", d.alertMin) { d = d.copy(alertMin = it) }
                 Text(
                     "Shorter blips than the minimum aren't counted. A gap between start and end values stops flicker from splitting one event in two.",
                     style = MaterialTheme.typography.labelSmall,

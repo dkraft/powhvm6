@@ -14,7 +14,8 @@ data class PowerEvent(
     val peak: Double?,
     val avg: Double?,
     val kwh: Double?,
-    val truncated: Boolean
+    val truncated: Boolean,
+    val overrun: Boolean = false
 )
 
 /** A generic event tracker (rule + totals + live state). */
@@ -47,7 +48,12 @@ data class Tracker(
     val livePeak: Double?,
     val liveKwh: Double?,
     val liveValue: Double?,
-    val lastEvent: PowerEvent?
+    val lastEvent: PowerEvent?,
+    val alertS: Double? = null,
+    val alertRepeatS: Double? = null,
+    val latched: Boolean = false,
+    val overrun: Boolean = false,
+    val alertId: Long? = null
 )
 
 data class EventsList(
@@ -70,7 +76,9 @@ data class TrackerDraft(
     val endValue: String = "600",
     val endHoldS: String = "10",
     /** Minutes; blank = no limit. */
-    val maxMin: String = "60"
+    val maxMin: String = "60",
+    /** Minutes; blank = off. */
+    val alertMin: String = ""
 ) {
     fun toJson(): JSONObject {
         fun num(s: String, what: String): Double =
@@ -86,6 +94,8 @@ data class TrackerDraft(
             .put("end_hold_s", num(endHoldS, "End hold time"))
         if (maxMin.isBlank()) o.put("max_s", JSONObject.NULL)
         else o.put("max_s", num(maxMin, "Max duration") * 60.0)
+        if (alertMin.isBlank()) o.put("alert_s", JSONObject.NULL)
+        else o.put("alert_s", num(alertMin, "Alert after") * 60.0)
         return o
     }
 
@@ -94,7 +104,8 @@ data class TrackerDraft(
         fun from(t: Tracker) = TrackerDraft(
             name = t.name, metric = t.metric, startOp = t.startOp, startValue = s(t.startValue),
             minS = s(t.minS), endOp = t.endOp, endValue = s(t.endValue), endHoldS = s(t.endHoldS),
-            maxMin = t.maxS?.let { s(Math.round(it / 6.0) / 10.0) } ?: ""
+            maxMin = t.maxS?.let { s(Math.round(it / 6.0) / 10.0) } ?: "",
+            alertMin = t.alertS?.let { s(Math.round(it / 6.0) / 10.0) } ?: ""
         )
     }
 }
@@ -117,7 +128,8 @@ object EventsApi {
         peak = optD(o, "peak"),
         avg = optD(o, "avg"),
         kwh = optD(o, "kwh"),
-        truncated = o.optBoolean("truncated", false)
+        truncated = o.optBoolean("truncated", false),
+        overrun = o.optBoolean("overrun", false)
     )
 
     fun parseTracker(o: JSONObject) = Tracker(
@@ -146,7 +158,12 @@ object EventsApi {
         livePeak = optD(o, "live_peak"),
         liveKwh = optD(o, "live_kwh"),
         liveValue = optD(o, "live_value"),
-        lastEvent = o.optJSONObject("last_event")?.let { parseEvent(it) }
+        lastEvent = o.optJSONObject("last_event")?.let { parseEvent(it) },
+        alertS = optD(o, "alert_s"),
+        alertRepeatS = optD(o, "alert_repeat_s"),
+        latched = o.optBoolean("latched", false),
+        overrun = o.optBoolean("overrun", false),
+        alertId = if (o.has("alert_id") && !o.isNull("alert_id")) o.optLong("alert_id") else null
     )
 
     private fun request(host: String, method: String, path: String, body: JSONObject? = null): JSONObject {
@@ -243,3 +260,54 @@ fun fmtWhen(ms: Long?): String = if (ms == null) "—" else
 fun fmtDate(ms: Long?): String = if (ms == null) "—" else
     java.time.Instant.ofEpochMilli(ms).atZone(java.time.ZoneId.systemDefault()).format(DATE_ONLY)
 
+
+/** One row of GET /api/v1/alerts. */
+data class PiAlert(
+    val id: Long,
+    val trackerId: Long,
+    val trackerName: String,
+    val message: String,
+    val active: Boolean,
+    val acked: Boolean
+)
+
+object AlertsApi {
+    fun list(host: String, activeOnly: Boolean = true): List<PiAlert> {
+        val o = request(host, "GET", "/api/v1/alerts" + if (activeOnly) "?active=1" else "")
+        val out = mutableListOf<PiAlert>()
+        o.optJSONArray("alerts")?.let { a ->
+            for (i in 0 until a.length()) {
+                val x = a.getJSONObject(i)
+                out += PiAlert(x.optLong("id"), x.optLong("tracker_id"), x.optString("tracker_name"),
+                    x.optString("message"), x.optBoolean("active", true), x.optBoolean("acked", false))
+            }
+        }
+        return out
+    }
+
+    fun ack(host: String, id: Long) {
+        request(host, "POST", "/api/v1/alerts/$id/ack")
+    }
+
+    private fun request(host: String, method: String, path: String): JSONObject {
+        val conn = java.net.URL("http://$host$path").openConnection() as java.net.HttpURLConnection
+        conn.connectTimeout = 4000
+        conn.readTimeout = 6000
+        conn.requestMethod = method
+        if (method == "POST") {
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            conn.outputStream.use { it.write("{}".toByteArray()) }
+        }
+        try {
+            val code = conn.responseCode
+            val text = (if (code in 200..299) conn.inputStream else conn.errorStream ?: conn.inputStream)
+                .bufferedReader().use { it.readText() }
+            val o = runCatching { JSONObject(text) }.getOrNull()
+            if (code !in 200..299) throw Exception(o?.optString("message")?.takeIf { it.isNotEmpty() } ?: "HTTP $code")
+            return o ?: throw Exception("Bad reply from the Pi")
+        } finally {
+            conn.disconnect()
+        }
+    }
+}
