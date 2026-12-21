@@ -3939,12 +3939,13 @@ class EventEngine:
             " overrun, overrun_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
             (t["id"], start, end, dur, peak, avg, kwh, int(truncated),
              int(bool(overrun)), overrun_at if overrun else None))
-        return self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
+        ev_id = self.db.execute("SELECT last_insert_rowid()").fetchone()[0]
         self.db.execute("UPDATE trackers SET count = count + 1, kwh = kwh + ?, total_s = total_s + ?"
                         " WHERE id = ?", (kwh or 0.0, dur, t["id"]))
         row = self.db.execute("SELECT count, kwh, total_s FROM trackers WHERE id=?", (t["id"],)).fetchone()
         if row and t["id"] in self.trackers:
             self.trackers[t["id"]].update(dict(row))
+        return ev_id
 
     # In-progress events are checkpointed to meta ('live:<id>') so a script restart
     # doesn't lose them: on startup they resume, or close at their last sample if the

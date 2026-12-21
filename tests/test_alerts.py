@@ -173,6 +173,21 @@ class OverrunTests(Base):
         self.assertEqual(len(evs), 1)
         self.assertEqual(evs[0]["overrun"], 0)
 
+    def test_totals_increment_after_event(self):
+        e = self.engine()
+        tid = self.pump(e, alert_s=60)
+        before = e.get_api(tid)
+        self.run_load(e, T0, T0 + 150, 1400)
+        self.run_load(e, T0 + 152, T0 + 170, 100)
+        self.assertEqual(len(self.events(e)), 1)
+        after = e.get_api(tid)
+        self.assertEqual(after["count"], before["count"] + 1)
+        self.assertGreater(after["kwh"], before["kwh"])
+        self.assertGreater(after["total_s"], before["total_s"])
+        self.assertAlmostEqual(after["total_s"] - before["total_s"], self.events(e)[0]["duration_s"], places=3)
+        row = dict(e.db.execute("SELECT count, kwh, total_s FROM trackers WHERE id=?", (tid,)).fetchone())
+        self.assertEqual(row["count"], after["count"])
+
     def test_alert_off_by_default(self):
         e = self.engine()
         self.pump(e)
