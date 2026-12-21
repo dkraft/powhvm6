@@ -134,6 +134,9 @@ fun EventsScreen(
                 vm.eventsError?.let { err ->
                     item { ErrorCard(err) }
                 }
+                if (vm.unackedAlerts.isNotEmpty()) {
+                    item { UnackedAlertsCard(vm) }
+                }
                 if (list == null) {
                     if (vm.eventsError == null) item {
                         Row(Modifier.fillMaxWidth().padding(24.dp), horizontalArrangement = Arrangement.Center) {
@@ -572,4 +575,33 @@ private fun NumField(label: String, value: String, onValue: (String) -> Unit) {
         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
         modifier = Modifier.fillMaxWidth()
     )
+}
+
+@Composable
+private fun UnackedAlertsCard(vm: MainViewModel) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = RUNNING.copy(alpha = 0.15f))
+    ) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(
+                "Unacknowledged alerts (${vm.unackedAlerts.size})",
+                style = MaterialTheme.typography.titleSmall, color = RUNNING, fontWeight = FontWeight.Bold
+            )
+            vm.unackedAlerts.forEach { a ->
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(a.trackerName, style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
+                        Text(a.message, style = MaterialTheme.typography.bodySmall)
+                        Text(
+                            "${fmtWhen(a.raisedMs)} · " + if (a.active) "running" else "ended",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.7f)
+                        )
+                    }
+                    TextButton(onClick = { vm.ackAlert(a.id) }) { Text("Ack") }
+                }
+            }
+        }
+    }
 }

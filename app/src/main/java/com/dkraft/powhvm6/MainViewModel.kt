@@ -312,6 +312,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Active alerts from GET /api/v1/alerts?active=1 (empty on older Pi scripts). */
     var activeAlerts by mutableStateOf<List<PiAlert>>(emptyList())
         private set
+    /** Unacknowledged alerts (active or ended) from the latest 20, newest first. */
+    var unackedAlerts by mutableStateOf<List<PiAlert>>(emptyList())
+        private set
     /** Wall clock when [events] arrived; the UI ticks live timers from here. */
     var eventsFetchedAtMs by mutableStateOf(0L)
         private set
@@ -352,7 +355,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             events = l
             eventsFetchedAtMs = System.currentTimeMillis()
             eventsError = null
-            activeAlerts = try { onRoute { AlertsApi.list(it, true) } } catch (e: Exception) { emptyList() }
+            val recent = try { onRoute { AlertsApi.list(it, false, 20) } } catch (e: Exception) { emptyList() }
+            activeAlerts = recent.filter { it.active }
+            unackedAlerts = recent.filter { !it.acked }
         } catch (e: Exception) {
             eventsError = msg(e)
         }

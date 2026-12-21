@@ -35,6 +35,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import com.dkraft.powhvm6.HostAddr
 import com.dkraft.powhvm6.MainViewModel
+import com.dkraft.powhvm6.AlertMonitorService
 import com.dkraft.powhvm6.Settings
 import com.dkraft.powhvm6.ThemeMode
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -399,5 +400,18 @@ private fun AlertMonitorCard(vm: MainViewModel) {
                 else vm.updateAlertMonitor(on)
             })
         }
+        val ctx = androidx.compose.ui.platform.LocalContext.current
+        val testLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) AlertMonitorService.postTestNotification(ctx)
+        }
+        TextButton(
+            modifier = Modifier.padding(start = 8.dp, bottom = 4.dp),
+            onClick = {
+                if (Build.VERSION.SDK_INT >= 33 &&
+                    ctx.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+                ) testLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                else AlertMonitorService.postTestNotification(ctx)
+            }
+        ) { Text("Send test alert") }
     }
 }

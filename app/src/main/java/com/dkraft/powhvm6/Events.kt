@@ -268,18 +268,22 @@ data class PiAlert(
     val trackerName: String,
     val message: String,
     val active: Boolean,
-    val acked: Boolean
+    val acked: Boolean,
+    val raisedMs: Long? = null
 )
 
 object AlertsApi {
-    fun list(host: String, activeOnly: Boolean = true): List<PiAlert> {
-        val o = request(host, "GET", "/api/v1/alerts" + if (activeOnly) "?active=1" else "")
+    fun list(host: String, activeOnly: Boolean = false, limit: Int = 20): List<PiAlert> {
+        val o = request(host, "GET", "/api/v1/alerts?limit=$limit" + if (activeOnly) "&active=1" else "")
         val out = mutableListOf<PiAlert>()
         o.optJSONArray("alerts")?.let { a ->
             for (i in 0 until a.length()) {
                 val x = a.getJSONObject(i)
                 out += PiAlert(x.optLong("id"), x.optLong("tracker_id"), x.optString("tracker_name"),
-                    x.optString("message"), x.optBoolean("active", true), x.optBoolean("acked", false))
+                    x.optString("message"), x.optBoolean("active", true), x.optBoolean("acked", false),
+                    if (x.has("raised_at") && !x.isNull("raised_at"))
+                        runCatching { java.time.OffsetDateTime.parse(x.getString("raised_at")).toInstant().toEpochMilli() }.getOrNull()
+                    else null)
             }
         }
         return out

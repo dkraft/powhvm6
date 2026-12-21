@@ -18,7 +18,7 @@ import java.net.HttpURLConnection
 import java.net.URL
 
 /**
- * Foreground service: polls GET /api/v1/alerts?active=1 every 30 s on the configured Pi
+ * Foreground service: polls GET /api/v1/alerts?limit=20 every 30 s on the configured Pi
  * (primary, then the ZeroTier fallback) and posts a high-importance notification for every
  * new unacknowledged alert, and again when the Pi bumps last_notified_at (repeat).
  * Read-only apart from the Acknowledge action (POST /api/v1/alerts/<id>/ack).
@@ -51,8 +51,8 @@ class AlertMonitorService : Service() {
 
     private fun startAsForeground(text: String) {
         val n = statusNotification(text)
-        if (Build.VERSION.SDK_INT >= 29) {
-            ServiceCompat.startForeground(this, STATUS_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+        if (Build.VERSION.SDK_INT >= 34) {
+            ServiceCompat.startForeground(this, STATUS_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         } else {
             startForeground(STATUS_ID, n)
         }
@@ -110,7 +110,7 @@ class AlertMonitorService : Service() {
         var unsupported = false
         for (h in hs) {
             try {
-                reply = request(h, "GET", "/api/v1/alerts?active=1")
+                reply = request(h, "GET", "/api/v1/alerts?limit=20")
                 break
             } catch (e: UnsupportedOperationException) {
                 unsupported = true
@@ -123,43 +123,51 @@ class AlertMonitorService : Service() {
             return
         }
         val arr = reply.optJSONArray("alerts")
-        val activeIds = mutableSetOf<Long>()
         val prefs = getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        val inList = mutableSetOf<Long>()
+        val ackedIds = mutableSetOf<Long>()
         var unacked = 0
+        val nowS = System.currentTimeMillis() / 1000.0
         if (arr != null) {
             for (i in 0 until arr.length()) {
                 val a = arr.getJSONObject(i)
                 val id = a.optLong("id")
-                activeIds += id
-                val acked = a.optBoolean("acked", false)
-                if (acked) {
+                inList += id
+                val key = "seen_$id"
+                if (a.optBoolean("acked", false)) {
+                    ackedIds += id
                     nm().cancel(alertNotifId(id))
                     continue
                 }
                 unacked++
+                // Unacknowledged alerts stay in the shade even after the run ends on the Pi.
+                val active = a.optBoolean("active", a.isNull("cleared_at"))
+                val raised = a.optDouble("raised_at_epoch", 0.0)
+                val recent = raised > 0 && nowS - raised <= 24 * 3600
                 val notified = a.optDouble("last_notified_at_epoch", 0.0)
-                val key = "seen_$id"
                 val seen = prefs.getString(key, null)?.toDoubleOrNull()
-                if (seen == null || notified > seen + 0.5) {
-                    postAlert(id, a.optString("tracker_name", "Tracker"), a.optString("message", "Running too long"))
+                if (seen == null) {
+                    if (active || recent) {
+                        postAlert(id, a.optString("tracker_name", "Tracker"), a.optString("message", "Running too long"), active)
+                        prefs.edit().putString(key, notified.toString()).apply()
+                    }
+                } else if (notified > seen + 0.5) {
+                    postAlert(id, a.optString("tracker_name", "Tracker"), a.optString("message", "Running too long"), active)
                     prefs.edit().putString(key, notified.toString()).apply()
                 }
             }
         }
-        // Forget alerts that are no longer active (cleared on the Pi) and drop their notifications.
+        // Forget bookkeeping only for acked alerts or ids that dropped out of the latest 20.
         val edit = prefs.edit()
         for (k in prefs.all.keys) {
             if (k.startsWith("seen_")) {
                 val id = k.removePrefix("seen_").toLongOrNull() ?: continue
-                if (id !in activeIds) {
-                    edit.remove(k)
-                    nm().cancel(alertNotifId(id))
-                }
+                if (id in ackedIds || id !in inList) edit.remove(k)
             }
         }
         edit.apply()
         val t = java.text.SimpleDateFormat("h:mm a", java.util.Locale.US).format(java.util.Date())
-        updateStatus("Monitoring powhvm6 alerts · checked $t" + if (unacked > 0) " · $unacked active" else "")
+        updateStatus("Monitoring powhvm6 alerts · checked $t" + if (unacked > 0) " · $unacked unacked" else "")
     }
 
     private fun ack(id: Long) {
@@ -198,7 +206,7 @@ class AlertMonitorService : Service() {
         }
     }
 
-    private fun postAlert(id: Long, title: String, message: String) {
+    private fun postAlert(id: Long, title: String, message: String, active: Boolean = true) {
         val ackIntent = Intent(this, AlertMonitorService::class.java)
             .setAction(ACTION_ACK).putExtra(EXTRA_ALERT_ID, id)
         val ack = if (Build.VERSION.SDK_INT >= 26) {
@@ -210,7 +218,7 @@ class AlertMonitorService : Service() {
         }
         val n = NotificationCompat.Builder(this, CH_ALERT)
             .setSmallIcon(android.R.drawable.stat_sys_warning)
-            .setContentTitle("$title: running too long")
+            .setContentTitle(if (active) "$title: running too long" else "$title: ran too long (ended)")
             .setContentText(message)
             .setStyle(NotificationCompat.BigTextStyle().bigText(message))
             .setPriority(NotificationCompat.PRIORITY_HIGH)
@@ -250,6 +258,29 @@ class AlertMonitorService : Service() {
         }
 
         /** Start if the setting is on and a Pi is configured; stop otherwise. Safe to call often. */
+        /** Sample high-importance alert so the user can check sound / heads-up delivery. */
+        fun postTestNotification(ctx: Context) {
+            createChannels(ctx)
+            val open = PendingIntent.getActivity(
+                ctx, 1, Intent(ctx, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+            )
+            val n = NotificationCompat.Builder(ctx, CH_ALERT)
+                .setSmallIcon(android.R.drawable.stat_sys_warning)
+                .setContentTitle("Test alert from powhvm6")
+                .setContentText("If you hear or see this, overrun alerts can reach you.")
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setCategory(NotificationCompat.CATEGORY_ALARM)
+                .setDefaults(NotificationCompat.DEFAULT_ALL)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build()
+            try {
+                (ctx.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager).notify(4999, n)
+            } catch (e: SecurityException) {
+            }
+        }
+
         fun sync(ctx: Context) {
             val s = Settings(ctx)
             if (s.alertMonitor && s.host.isNotEmpty()) {
