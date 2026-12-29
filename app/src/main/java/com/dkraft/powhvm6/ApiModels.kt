@@ -23,8 +23,19 @@ data class FeedInfo(
     val endApprox: Boolean,
     val lastBlipMs: Long? = null,
     val lastBlipMinV: Double? = null,
-    val blips24h: Int = 0
-)
+    val blips24h: Int = 0,
+    val cleared: Boolean = false,
+    val supportsClear: Boolean = false,
+    val lastBlipSeconds: Long? = null,
+    val blipCleared: Boolean = false
+) {
+    val displayedBlip: Boolean
+        get() = lastBlipMs != null && (outageStartMs == null || lastBlipMs > outageStartMs)
+    val displayedStartMs: Long?
+        get() = if (displayedBlip) lastBlipMs else outageStartMs
+    val displayCleared: Boolean
+        get() = if (displayedBlip) blipCleared else cleared
+}
 
 /** Pi -> inverter Modbus frame stats from /api/v1/now (Pi script v1.8+). */
 data class PiLink(
@@ -157,7 +168,11 @@ object Api {
             endApprox = o.optBoolean("last_outage_end_approx", false),
             lastBlipMs = isoMs(o, "last_blip_time"),
             lastBlipMinV = if (!o.has("last_blip_min_voltage") || o.isNull("last_blip_min_voltage")) null else o.getDouble("last_blip_min_voltage"),
-            blips24h = o.optInt("blips_24h", 0)
+            blips24h = o.optInt("blips_24h", 0),
+            cleared = o.optBoolean("last_outage_cleared", false),
+            supportsClear = o.has("last_outage_cleared"),
+            lastBlipSeconds = if (!o.has("last_blip_seconds") || o.isNull("last_blip_seconds")) null else o.optLong("last_blip_seconds"),
+            blipCleared = o.optBoolean("last_blip_cleared", false)
         )
     }
 
@@ -208,6 +223,30 @@ object Api {
         conn.readTimeout = 3000
         conn.requestMethod = "GET"
         return JSONObject(conn.inputStream.bufferedReader().use { it.readText() })
+    }
+
+    /** Persistently dismiss the last completed outage on the Pi. Never writes inverter settings. */
+    fun clearLastOutage(host: String, startMs: Long): JSONObject {
+        val conn = java.net.URL("http://" + host + "/api/v1/feed/clear").openConnection() as java.net.HttpURLConnection
+        try {
+            conn.connectTimeout = 4000
+            conn.readTimeout = 6000
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json")
+            val body = JSONObject().put("event_time", java.time.Instant.ofEpochMilli(startMs).toString())
+            conn.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            val o = runCatching { JSONObject(text) }.getOrNull()
+            if (code == 404) throw Exception("Update hdmi-inverter.py on the Pi to clear the last outage.")
+            if (code !in 200..299) throw Exception(o?.optString("message")?.takeIf { it.isNotEmpty() } ?: ("HTTP " + code))
+            if (o == null || !o.optBoolean("ok", false)) throw Exception("Bad reply from the Pi")
+            return o
+        } finally {
+            conn.disconnect()
+        }
     }
 
     /** Zero the Charging/Discharging minute counters on the Pi. Never writes inverter settings. */
@@ -406,27 +445,38 @@ fun fmtDuration(seconds: Long): String = when {
 /** The dashboard "AC Feed" tile (Status group), or null if the Pi doesn't report feed state. */
 fun feedField(feed: FeedInfo?, nowMs: Long = System.currentTimeMillis()): Field? {
     feed ?: return null
-    val start = feed.outageStartMs
-    val end = feed.outageEndMs
-    val blip = feed.lastBlipMs
+    val activeStart = feed.outageStartMs
+    val useBlip = feed.displayedBlip
+    val visible = !feed.displayCleared
+    val start = if (visible && !useBlip) feed.outageStartMs else null
+    val end = if (start != null) feed.outageEndMs else null
+    val blip = if (visible && useBlip) feed.lastBlipMs else null
+    val blipEnd = blip?.let { it + (feed.lastBlipSeconds ?: 0L) * 1000L }
+    val blipText = blip?.let {
+        "Last out ${fmtWhen(it, nowMs)}" +
+            (feed.lastBlipSeconds?.let { seconds -> " · ${fmtDuration(seconds)}" } ?: "")
+    }
     return when {
         feed.ok == false -> Field("feed", "AC Feed", "status",
-            if (start != null) "Down since ${fmtWhen(start, nowMs)}" else "Down",
+            if (activeStart != null) "Down since ${fmtWhen(activeStart, nowMs)}" else "Down",
             null, tone = 2,
-            sub = if (start != null) "for ${fmtDuration((nowMs - start) / 1000)}" else null)
+            sub = if (activeStart != null) "for ${fmtDuration((nowMs - activeStart) / 1000)}" else null)
         feed.ok == null -> Field("feed", "AC Feed", "status", "—", null,
-            sub = if (start != null) "Last out ${fmtWhen(start, nowMs)}" else null)
+            sub = when {
+                start != null -> "Last out ${fmtWhen(start, nowMs)}"
+                blip != null -> blipText
+                else -> null
+            })
         start != null && end != null && nowMs - end < FEED_ALERT_MS -> Field("feed", "AC Feed", "status",
             "Last out ${fmtWhen(start, nowMs)} · ${if (feed.endApprox) "~" else ""}${fmtDuration(feed.outageSeconds ?: ((end - start) / 1000))}",
             null, tone = 2)
-        blip != null && nowMs - blip < FEED_ALERT_MS -> Field("feed", "AC Feed", "status",
-            "Blip ${fmtWhen(blip, nowMs)}" + (if (feed.blips24h > 1) " · ${feed.blips24h} in 24 h" else ""),
-            null, tone = 3,
-            sub = feed.lastBlipMinV?.let { String.format(java.util.Locale.US, "min %.0f V", it) })
+        blip != null && blipEnd != null && nowMs - blipEnd < FEED_ALERT_MS -> Field("feed", "AC Feed", "status",
+            blipText ?: "OK", null, tone = 2,
+            sub = feed.lastBlipMinV?.takeIf { it < 200.0 }?.let { String.format(java.util.Locale.US, "min %.0f V", it) })
         else -> Field("feed", "AC Feed", "status", "OK", null, tone = 1,
             sub = when {
                 start != null -> "Last out ${fmtWhen(start, nowMs)}"
-                blip != null -> "Last blip ${fmtWhen(blip, nowMs)}"
+                blip != null -> blipText
                 else -> null
             })
     }

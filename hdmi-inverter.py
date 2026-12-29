@@ -1156,6 +1156,8 @@ FEED_MIN_HZ = 40.0
 FEED_DEBOUNCE = 3      # consecutive good block-0 polls (~6 s at INTERVAL 2 s) to change state
 FEED_SAG_V = 200.0     # blip: any good poll below this (or FEED_MIN_HZ) that doesn't become an outage
 BLIP_WINDOW_S = 24 * 3600
+FEED_LOAD_MIN_W = 50.0       # preceding load carried by AC; overnight standby shows ~0 W
+FEED_TRANSFER_DIS_A = 1.0
 BLIP_KEEP = 500        # cap on stored blip timestamps
 
 
@@ -1188,6 +1190,12 @@ class FeedTracker:
         self._sag_start = None    # current run of sagging polls
         self._sag_min = None
         self._sag_outage = False  # this run turned into a full outage
+        self.last_blip_seconds = None
+        self.blip_cleared = False
+        self._ac_load_run = 0
+        self._transfer_active = False
+        self._standby_discharge = False
+        self._last_note = None
         try:
             with open(path) as f:
                 d = json.load(f)
@@ -1197,19 +1205,58 @@ class FeedTracker:
             self.blips = [float(t) for t in d.get("blips") or []]
             self.last_blip = d.get("last_blip")
             self.last_blip_min_v = d.get("last_blip_min_v")
+            self.cleared = bool(d.get("cleared"))
+            self.last_blip_seconds = d.get("last_blip_seconds")
+            self.blip_cleared = bool(d.get("blip_cleared"))
         except (OSError, ValueError, TypeError):
             pass
+
+    cleared = False  # user dismissed the last completed outage from the display
 
     def _save(self):
         tmp = self.path + ".tmp"
         try:
             with open(tmp, "w") as f:
                 json.dump({"start": self.start, "end": self.end, "end_approx": self.end_approx,
+                           "cleared": self.cleared,
+                           "last_blip_seconds": self.last_blip_seconds,
+                           "blip_cleared": self.blip_cleared,
                            "blips": self.blips, "last_blip": self.last_blip,
                            "last_blip_min_v": self.last_blip_min_v}, f)
             os.replace(tmp, self.path)
+            return True
         except OSError:
-            pass
+            return False
+
+    def latest_display(self):
+        candidates = []
+        if self.start is not None:
+            candidates.append(self.start)
+        if self.last_blip is not None:
+            candidates.append(self.last_blip)
+        # A blip cannot normally share the exact start of an outage.
+        return max(candidates) if candidates else None
+
+    def clear_last(self, expected_start=None, event_time=None):
+        # Hide completed events without deleting recorded times used by other monitors.
+        if self.ok is False or (self.start is not None and self.end is None):
+            return 409, {"ok": False, "message": "The grid outage is still ongoing."}
+        if event_time is not None:
+            latest = self.latest_display()
+            if latest is None or iso_local(latest) != event_time:
+                return 409, {"ok": False, "message": "The last outage changed. Try again."}
+        elif expected_start is not None and (self.start is None or iso_local(self.start) != expected_start):
+            return 409, {"ok": False, "message": "The last outage changed. Try again."}
+        elif self.start is None:
+            return 409, {"ok": False, "message": "There is no last outage to clear."}
+        before = (self.cleared, self.blip_cleared)
+        self.cleared = self.start is not None
+        self.blip_cleared = self.last_blip is not None
+        if not self._save():
+            self.cleared, self.blip_cleared = before
+            return 500, {"ok": False, "message": "Could not save the cleared outage on the Pi."}
+        return 200, {"ok": True, "last_outage_cleared": self.cleared,
+                     "last_blip_cleared": self.blip_cleared}
 
     @staticmethod
     def grid_up(regs):
@@ -1218,9 +1265,52 @@ class FeedTracker:
     def _prune(self, now):
         self.blips = [t for t in self.blips if now - t < BLIP_WINDOW_S][-BLIP_KEEP:]
 
-    def _note_sag(self, regs, now):
+    @staticmethod
+    def input_up(regs):
+        # Acceptable AC input for the configured range: UPS 170-280 V, Appliances 90-280 V.
+        if not FeedTracker.grid_up(regs):
+            return False
+        if len(regs) > 37 and regs[37] in (0, 1):
+            v = regs[1] / 10.0
+            low = 170.0 if regs[37] == 1 else 90.0
+            return low <= v <= 280.0
+        return True
+
+    def _battery_transfer(self, regs, now, suppress=False):
+        # Infer an input drop when Utility first switches an already supplied load
+        # to the battery. Normal standby bursts start while the preceding load is zero.
+        if len(regs) < 45:
+            return False
+        last, self._last_note = self._last_note, now
+        if last is not None and (now - last > 15.0 or now < last):
+            self._ac_load_run = 0
+            self._transfer_active = False
+            self._standby_discharge = False
+        if suppress or regs[36] != 0:
+            self._ac_load_run = 0
+            self._transfer_active = False
+            self._standby_discharge = False
+            return False
+        discharging = float(regs[8]) >= FEED_TRANSFER_DIS_A and float(regs[7]) < 1.0
+        if discharging:
+            if not self._transfer_active and not self._standby_discharge:
+                restarting = (self.ok is None and self.start is not None and self.end is None)
+                if self._ac_load_run >= 2 or restarting:
+                    self._transfer_active = True
+                else:
+                    self._standby_discharge = True
+            return self._transfer_active
+        self._transfer_active = False
+        self._standby_discharge = False
+        if self.input_up(regs) and float(regs[11]) >= FEED_LOAD_MIN_W:
+            self._ac_load_run += 1
+        else:
+            self._ac_load_run = 0
+        return False
+
+    def _note_sag(self, regs, now, input_down=False):
         v, hz = regs[1] / 10.0, regs[2] / 10.0
-        if v < FEED_SAG_V or hz < FEED_MIN_HZ:
+        if input_down or v < FEED_SAG_V or hz < FEED_MIN_HZ:
             if self._sag_start is None:
                 self._sag_start, self._sag_min, self._sag_outage = now, v, False
             else:
@@ -1231,13 +1321,16 @@ class FeedTracker:
                 self._prune(now)
                 self.blips.append(self._sag_start)
                 self.last_blip, self.last_blip_min_v = self._sag_start, round(self._sag_min, 1)
+                self.last_blip_seconds = max(0, int(round(now - self._sag_start)))
+                self.blip_cleared = False
                 self._save()
             self._sag_start = None
 
-    def note(self, regs, now=None):
+    def note(self, regs, now=None, suppress_battery=False):
         now = time.time() if now is None else now
-        self._note_sag(regs, now)
-        up = self.grid_up(regs)
+        transfer = self._battery_transfer(regs, now, suppress_battery)
+        up = self.input_up(regs) and not transfer
+        self._note_sag(regs, now, input_down=not up)
         if up == self._run_state:
             self._run += 1
         else:
@@ -1252,6 +1345,7 @@ class FeedTracker:
             if prev is None and self.start is not None and self.end is None:
                 return  # restarted during an outage that's already recorded
             self.start, self.end, self.end_approx = self._first_seen, None, False
+            self.cleared = False
             self._save()
         elif self.start is not None and self.end is None:
             # Grid back. If we only learn this right after startup, the real
@@ -1270,8 +1364,11 @@ class FeedTracker:
             "last_outage_end": iso_local(self.end),
             "last_outage_seconds": secs,
             "last_outage_end_approx": self.end_approx if self.end is not None else None,
+            "last_outage_cleared": self.cleared,
             "last_blip_time": iso_local(self.last_blip),
             "last_blip_min_voltage": self.last_blip_min_v,
+            "last_blip_seconds": self.last_blip_seconds,
+            "last_blip_cleared": self.blip_cleared,
             "blips_24h": sum(1 for t in self.blips if time.time() - t < BLIP_WINDOW_S),
         }
 
@@ -4492,6 +4589,7 @@ class ApiHandler(BaseHTTPRequestHandler):
                         "GET /api/v1/cycles?type=consumption|calibration&limit=N",
                         "GET /api/v1/cycles/last?type=consumption|calibration&points=N",
                         "POST /api/v1/tallies/reset",
+                        "POST /api/v1/feed/clear",
                         "GET /api/v1/calibration/status",
                         "POST /api/v1/calibration/start",
                         "POST /api/v1/calibration/cancel",
@@ -4518,6 +4616,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/v1/tallies/reset":
             self._post_tallies_reset()
+            return
+        if path == "/api/v1/feed/clear":
+            self._post_feed_clear()
             return
         if path in ("/api/v1/calibration/start", "/api/v1/calibration/cancel", "/api/v1/calibration/continue",
                     "/api/v1/calibration/config"):
@@ -4633,6 +4734,46 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._json(200, reset_tallies())
         except Exception as exc:
             self._json(500, {"ok": False, "message": f"{type(exc).__name__}: {exc}"})
+
+    def _post_feed_clear(self) -> None:
+        """Dismiss the displayed last outage. Never touches the inverter."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._json(415, {"ok": False, "message": "Content-Type must be application/json"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = -1
+        if length <= 0 or length > 1024:
+            self._json(400, {"ok": False, "message": "bad body length"})
+            return
+        try:
+            body = json.loads(self.rfile.read(length))
+            if not isinstance(body, dict):
+                raise ValueError()
+            if "event_time" in body and "last_outage_start" in body:
+                raise ValueError()
+            use_event = "event_time" in body
+            expected = body.get("event_time") if use_event else body.get("last_outage_start")
+            if use_event and expected is None:
+                raise ValueError()
+            if expected is not None:
+                if not isinstance(expected, str):
+                    raise ValueError()
+                dt = datetime.datetime.fromisoformat(expected[:-1] + "+00:00" if expected.endswith("Z") else expected)
+                if dt.tzinfo is None:
+                    raise ValueError()
+                expected = iso_local(dt.timestamp())
+        except (ValueError, TypeError, OverflowError, OSError):
+            self._json(400, {"ok": False, "message": "body must be a JSON object with an optional ISO last_outage_start"})
+            return
+        with api_lock:
+            if use_event:
+                code, payload = feed.clear_last(event_time=expected)
+            else:
+                code, payload = feed.clear_last(expected)
+        self._json(code, payload)
 
     def _post_events(self, path) -> None:
         """Event trackers only touch the Pi's own database, never the inverter."""
@@ -4787,7 +4928,7 @@ def main() -> None:
                     except Exception:
                         pass  # cycle detection must never stop the poll loop
                 with api_lock:
-                    feed.note(regs)
+                    feed.note(regs, suppress_battery=bool(calibrator is not None and calibrator.active))
                 if events_engine is not None:
                     try:
                         events_engine.feed(time.time(), metric_values(regs))

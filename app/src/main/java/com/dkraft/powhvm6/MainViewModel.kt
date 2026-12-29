@@ -120,6 +120,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** One poll: current route, failing over (primary -> fallback) or back (every ~60 s). */
     private suspend fun pollOnce(primary: String) {
+        val clearGeneration = feedClearGeneration
         val fallback = settings.fallbackAddr
         val now = System.currentTimeMillis()
         val order = mutableListOf<Pair<String, Boolean>>()
@@ -142,7 +143,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 if (!isPrimary && !onFallback) lastPrimaryTry = System.currentTimeMillis()
                 onFallback = !isPrimary
                 appLink = appLink.onRoute(if (isPrimary) "LAN" else "ZeroTier").good((System.nanoTime() - t0) / 1e6)
-                snapshot = s
+                val f = s.feed
+                snapshot = if (clearGeneration != feedClearGeneration && f != null &&
+                    f.displayedStartMs != null && f.displayedStartMs == clearedFeedStart && f.ok != false &&
+                    !(f.outageStartMs != null && f.outageEndMs == null))
+                    s.copy(feed = f.copy(cleared = true, blipCleared = true)) else s
                 error = null
                 if (switched && settingDefs.isEmpty()) loadSettings()
                 return
@@ -575,6 +580,43 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 tallyMessage = msg(e)
             }
             tallyBusy = false
+        }
+    }
+
+    var feedClearBusy by mutableStateOf(false)
+        private set
+    var feedClearError by mutableStateOf<String?>(null)
+    private var feedClearGeneration = 0
+    private var clearedFeedStart: Long? = null
+
+    fun clearLastOutage(startMs: Long, primaryHost: String, done: () -> Unit) {
+        if (feedClearBusy) return
+        if (primaryHost != settings.host) {
+            feedClearError = "The connected Pi changed. Try again."
+            return
+        }
+        viewModelScope.launch {
+            feedClearBusy = true
+            feedClearError = null
+            try {
+                onRoute { Api.clearLastOutage(it, startMs) }
+                if (primaryHost == settings.host) {
+                    val s = snapshot
+                    val f = s?.feed
+                    clearedFeedStart = startMs
+                    feedClearGeneration++
+                    if (s != null && f != null && f.displayedStartMs == startMs) {
+                        snapshot = s.copy(feed = f.copy(cleared = true, blipCleared = true))
+                    }
+                }
+                done()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                feedClearError = msg(e)
+            } finally {
+                feedClearBusy = false
+            }
         }
     }
 

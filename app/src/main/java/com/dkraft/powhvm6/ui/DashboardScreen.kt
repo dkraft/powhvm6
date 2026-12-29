@@ -2,6 +2,7 @@ package com.dkraft.powhvm6.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material3.Icon
@@ -26,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -76,6 +78,41 @@ fun DashboardScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
             }
         }
         return
+    }
+
+    // Capture the displayed outage so confirmation cannot dismiss a newer one.
+    var clearTarget by androidx.compose.runtime.remember(host) {
+        androidx.compose.runtime.mutableStateOf<Long?>(null)
+    }
+    clearTarget?.let { target ->
+        val f = snap.feed
+        val unavailable = when {
+            f == null -> "AC Feed data is unavailable."
+            !f.supportsClear -> "Update hdmi-inverter.py on the Pi to clear the last outage."
+            f.ok == false || (f.outageStartMs != null && f.outageEndMs == null) -> "The grid outage is still ongoing."
+            f.displayCleared || f.displayedStartMs != target -> "The last outage changed or was already cleared."
+            else -> null
+        }
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { if (!vm.feedClearBusy) clearTarget = null },
+            title = { Text("Clear last outage?") },
+            text = {
+                Text(unavailable ?: vm.feedClearError
+                    ?: "Remove the last outage from the AC Feed card. A new outage will appear normally. Inverter settings won't change.")
+            },
+            confirmButton = {
+                if (unavailable == null) androidx.compose.material3.TextButton(
+                    enabled = !vm.feedClearBusy,
+                    onClick = { vm.clearLastOutage(target, host) { clearTarget = null } }
+                ) { Text(if (vm.feedClearBusy) "Clearing…" else "Clear") }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(
+                    enabled = !vm.feedClearBusy,
+                    onClick = { clearTarget = null }
+                ) { Text(if (unavailable == null) "Cancel" else "Close") }
+            }
+        )
     }
 
     val visible = snap.fields.filter { vm.isFieldVisible(it.id) }
@@ -146,7 +183,14 @@ fun DashboardScreen(vm: MainViewModel, modifier: Modifier = Modifier) {
         for ((groupName, fields) in orderGroups(groups)) {
             item {
                 if (groupName == "live") LiveCard(groupName, fields, editable, onEdit = { vm.beginEdit(fieldId = it) })
-                else GroupCard(groupName, fields, editable, onEdit = { vm.beginEdit(fieldId = it) })
+                else GroupCard(groupName, fields, editable, onEdit = { vm.beginEdit(fieldId = it) },
+                    onFeedLongPress = {
+                        val f = snap.feed
+                        if (f != null && (f.ok == false || (f.displayedStartMs != null && !f.displayCleared))) {
+                            vm.feedClearError = null
+                            clearTarget = f.displayedStartMs ?: 0L
+                        }
+                    })
             }
         }
 
@@ -303,7 +347,8 @@ fun GroupCard(
     groupName: String,
     fields: List<Field>,
     editable: Set<String> = emptySet(),
-    onEdit: (String) -> Unit = {}
+    onEdit: (String) -> Unit = {},
+    onFeedLongPress: (() -> Unit)? = null
 ) {
     Card(
         modifier = Modifier.fillMaxWidth(),
@@ -318,13 +363,14 @@ fun GroupCard(
                 color = MaterialTheme.colorScheme.primary
             )
             Spacer(Modifier.height(8.dp))
-            FieldGrid(fields, editable, onEdit)
+            FieldGrid(fields, editable, onEdit, onFeedLongPress)
         }
     }
 }
 
 @Composable
-private fun FieldGrid(fields: List<Field>, editable: Set<String>, onEdit: (String) -> Unit) {
+private fun FieldGrid(fields: List<Field>, editable: Set<String>, onEdit: (String) -> Unit,
+                      onFeedLongPress: (() -> Unit)? = null) {
     Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
             val rows = (fields.size + 1) / 2
             for (r in 0 until rows) {
@@ -333,8 +379,10 @@ private fun FieldGrid(fields: List<Field>, editable: Set<String>, onEdit: (Strin
                     // (Using size / 2 here duplicated the middle field for odd counts.)
                     val left = fields.getOrNull(r)
                     val right = fields.getOrNull(r + rows)
-                    FieldCell(left, modifier = Modifier.weight(1f), editable = left?.id in editable, onEdit = onEdit)
-                    if (right != null) FieldCell(right, modifier = Modifier.weight(1f), editable = right.id in editable, onEdit = onEdit)
+                    FieldCell(left, modifier = Modifier.weight(1f), editable = left?.id in editable, onEdit = onEdit,
+                        onLongPress = if (left?.id == "feed") onFeedLongPress else null)
+                    if (right != null) FieldCell(right, modifier = Modifier.weight(1f), editable = right.id in editable, onEdit = onEdit,
+                        onLongPress = if (right.id == "feed") onFeedLongPress else null)
                     else Spacer(Modifier.weight(1f))
                 }
             }
@@ -342,17 +390,27 @@ private fun FieldGrid(fields: List<Field>, editable: Set<String>, onEdit: (Strin
 }
 
 @Composable
+@OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 fun FieldCell(
     field: Field?,
     modifier: Modifier = Modifier,
     editable: Boolean = false,
-    onEdit: (String) -> Unit = {}
+    onEdit: (String) -> Unit = {},
+    onLongPress: (() -> Unit)? = null
 ) {
     if (field == null) return
     Row(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .then(if (editable) Modifier.clickable { onEdit(field.id) } else Modifier)
+            .then(
+                if (onLongPress != null) Modifier.combinedClickable(
+                    onClick = { if (editable) onEdit(field.id) },
+                    onLongClickLabel = "Clear last outage",
+                    onLongClick = onLongPress
+                )
+                else if (editable) Modifier.clickable { onEdit(field.id) }
+                else Modifier
+            )
             .background(
                 MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
                 RoundedCornerShape(8.dp)
